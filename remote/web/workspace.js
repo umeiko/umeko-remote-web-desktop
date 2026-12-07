@@ -23,7 +23,7 @@
     $('workspace').inert = files || term || !$('desktop-view').hidden;
     $('desktop-view').inert = files || term;
     document.body.classList.toggle('tools-open', files || term);
-    if (!files && !term && !$('desktop-view').hidden) $('display').focus();
+    if (!files && !term && !$('desktop-view').hidden) $('desktop-text-input').focus({ preventScroll: true });
   }
   function size(bytes) { if (bytes < 1024) return `${bytes} B`; for (const [unit, factor] of [['GiB', 1024 ** 3], ['MiB', 1024 ** 2], ['KiB', 1024]]) if (bytes >= factor) return `${(bytes / factor).toFixed(1)} ${unit}`; }
   function filePath(name) { return `${directory === '/' ? '' : directory}/${name}`; }

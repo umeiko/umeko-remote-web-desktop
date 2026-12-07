@@ -3,6 +3,9 @@ const $ = (id) => document.getElementById(id);
 const base = location.pathname.replace(/\/+$/, '');
 let identity = null, expires = 0, client = null, keyboard = null, noticeTimer;
 let pointerCleanup = [], desktop = null, attempt = null, keySelection = 0;
+const textInput = $('desktop-text-input');
+const focusDesktop = () => textInput.focus({ preventScroll: true });
+const resetText = UmekoRemoteInput.bindText($('display'), textInput, (text) => attempt?.clipboard?.paste(text));
 const show = (id, visible = true) => { $(id).hidden = !visible; };
 function notice(message) { $('notice').textContent = message; show('notice'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => show('notice', false), 6500); }
 async function api(path, data) {
@@ -126,6 +129,7 @@ function releaseConnection() {
   for (const dispose of pointerCleanup) dispose();
   pointerCleanup = [];
   keyboard?.reset();
+  resetText();
   if (client) {
     client.onstatechange = null;
     client.onerror = null;
@@ -141,7 +145,7 @@ function disconnectDesktop() {
     desktop = null;
   }
   releaseConnection();
-  $('display').replaceChildren();
+  $('display').replaceChildren(textInput);
   desktopStats();
   $('desktop-resolution').textContent = '—';
   qualityAvailable();
@@ -249,7 +253,7 @@ async function openDesktop(context) {
     current.adaptive = UmekoRemoteDesktop.adaptiveState(context.tier);
     const desktopClient = new Guacamole.Client(tunnel);
     client = desktopClient;
-    $('display').replaceChildren(desktopClient.getDisplay().getElement());
+    $('display').replaceChildren(desktopClient.getDisplay().getElement(), textInput);
     desktopClient.getDisplay().onresize = scaleDesktop;
     desktopClient.onerror = (status) => {
       const retryable = ![Guacamole.Status.Code.CLIENT_UNAUTHORIZED, Guacamole.Status.Code.CLIENT_FORBIDDEN,
@@ -264,7 +268,7 @@ async function openDesktop(context) {
         applyDesktopSize(current);
         applyImageQuality(current);
         scaleDesktop();
-        if (!$('desktop-view').inert) $('display').focus();
+        if (!$('desktop-view').inert) focusDesktop();
       } else if (state === Guacamole.Client.State.DISCONNECTED) {
         // A protocol error may report its reason immediately after this event.
         queueMicrotask(() => endAttempt(current, '桌面连接已断开'));
@@ -287,7 +291,7 @@ async function openDesktop(context) {
     }
     const element = desktopClient.getDisplay().getElement();
     pointerCleanup = [new Guacamole.Mouse(element), new Guacamole.Mouse.Touchscreen(element)]
-      .map((source) => UmekoRemoteInput.bindPointer(source, desktopClient, () => $('display').focus()));
+      .map((source) => UmekoRemoteInput.bindPointer(source, desktopClient, focusDesktop));
     current.clipboard = UmekoRemoteClipboard.bind({
       display: $('display'), client: desktopClient,
       ready: () => attempt === current && !!current.connectedAt && !$('desktop-view').inert,
@@ -330,7 +334,7 @@ $('desktop-size-form').addEventListener('submit', (event) => {
   desktop.size = desktopSize();
   if (attempt) applyDesktopSize(attempt);
   closeDesktopMenus();
-  if (!$('desktop-view').inert) $('display').focus();
+  if (!$('desktop-view').inert) focusDesktop();
 });
 $('desktop-tools-toggle').addEventListener('click', (event) => {
   const expanded = event.currentTarget.getAttribute('aria-expanded') === 'true';
@@ -357,29 +361,42 @@ $('desktop-view').addEventListener('keydown', (event) => {
   trigger.focus();
 }, true);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && desktop?.waiting) openDesktop(desktop);
+  if (document.hidden) { keyboard?.reset(); resetText(); }
+  else if (desktop?.waiting) openDesktop(desktop);
 });
 $('desktop-disconnect').addEventListener('click', disconnectDesktop);
 $('desktop-fullscreen').addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); else $('desktop-view').requestFullscreen().catch(() => notice('浏览器不支持全屏')); });
 $('desktop-ctrl-alt-del').addEventListener('click', () => { for (const code of [0xffe3, 0xffe9, 0xffff]) client?.sendKeyEvent(1, code); for (const code of [0xffff, 0xffe9, 0xffe3]) client?.sendKeyEvent(0, code); });
-$('display').addEventListener('blur', () => keyboard?.reset());
-window.addEventListener('blur', () => keyboard?.reset());
+$('display').addEventListener('focus', () => queueMicrotask(() => {
+  if (document.activeElement === $('display')) focusDesktop();
+}));
+$('display').addEventListener('focusout', (event) => {
+  if ($('display').contains(event.relatedTarget)) return;
+  keyboard?.reset();
+  resetText();
+});
+window.addEventListener('blur', () => { keyboard?.reset(); resetText(); });
 window.addEventListener('resize', scaleDesktop);
 document.addEventListener('fullscreenchange', scaleDesktop);
 $('desktop-ime').addEventListener('click', () => {
   keyboard?.reset();
   for (const code of [0xffe3, 0x20]) client?.sendKeyEvent(1, code);
   for (const code of [0x20, 0xffe3]) client?.sendKeyEvent(0, code);
-  $('display').focus();
+  focusDesktop();
 });
 $('desktop-keyboard').addEventListener('click', () => { const open = $('mobile-input').classList.toggle('open'); show('send-mobile', open); if (open) $('mobile-input').focus(); scaleDesktop(); });
 $('send-mobile').addEventListener('click', () => {
   if (!client) return;
-  for (const character of $('mobile-input').value) {
-    const point = character.codePointAt(0), keysym = point === 10 ? 0xff0d : point <= 255 ? point : 0x01000000 | point;
-    client.sendKeyEvent(1, keysym); client.sendKeyEvent(0, keysym);
+  const field = $('mobile-input');
+  if (/[^\x00-\x7f]/.test(field.value)) {
+    if (!attempt?.clipboard?.paste(field.value)) return;
+  } else {
+    for (const character of field.value) {
+      const point = character === '\n' ? 0xff0d : character.charCodeAt(0);
+      client.sendKeyEvent(1, point); client.sendKeyEvent(0, point);
+    }
   }
-  $('mobile-input').value = '';
+  field.value = '';
 });
 $('desktop-clipboard').addEventListener('click', () => $('clipboard-dialog').showModal());
 $('close-clipboard').addEventListener('click', () => $('clipboard-dialog').close());
@@ -387,7 +404,7 @@ $('clipboard-form').addEventListener('submit', (event) => {
   event.preventDefault();
   if (attempt?.clipboard?.send($('clipboard-text').value)) {
     $('clipboard-dialog').close();
-    $('display').focus();
+    focusDesktop();
   }
 });
 $('clipboard-copy-local').addEventListener('click', async () => {

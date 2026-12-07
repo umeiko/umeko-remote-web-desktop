@@ -70,7 +70,10 @@
         <button id="desktop-disconnect" class="danger">断开</button>
       </div>
     </div>
-    <div id="display" tabindex="0" aria-label="远程桌面，点击后可使用键盘和鼠标"></div>
+    <div id="display" tabindex="0" aria-label="远程桌面，点击后可使用键盘和鼠标">
+      <textarea id="desktop-text-input" tabindex="-1" aria-label="远程桌面键盘输入" inputmode="none"
+        autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    </div>
     <textarea id="mobile-input" aria-label="向远程桌面输入文本" placeholder="在此输入文字，然后点击发送"></textarea>
     <button id="send-mobile" class="secondary" hidden>发送文字</button>
   </section>

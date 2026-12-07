@@ -37,6 +37,12 @@
       client.sendKeyEvent(0, 0xffe3);
     }
 
+    function paste(text, shift = false) {
+      if (!text || !send(text)) return false;
+      shortcut(0x76, shift);
+      return true;
+    }
+
     function finishCopy(text) {
       if (!pendingCopy) return;
       const { timer, resolve, reject } = pendingCopy;
@@ -89,8 +95,7 @@
     document.addEventListener('paste', (event) => {
       if (!active() || !event.isTrusted) return;
       event.preventDefault();
-      const text = event.clipboardData?.getData(type);
-      if (text && send(text)) shortcut(0x76, pasteWithShift);
+      paste(event.clipboardData?.getData(type), pasteWithShift);
       pasteWithShift = false;
     }, capture);
 
@@ -106,7 +111,7 @@
         if (text && text !== knownText && revision === before && active()) send(text);
       } catch { /* Browsers are allowed to deny programmatic reads. */ }
     }
-    display.addEventListener('focus', syncOnFocus, { signal: events.signal });
+    display.addEventListener('focusin', syncOnFocus, { signal: events.signal });
     window.addEventListener('focus', syncOnFocus, { signal: events.signal });
 
     client.onclipboard = (stream, mime) => {
@@ -128,7 +133,7 @@
       };
     };
 
-    return { send, close() { events.abort(); finishCopy(); client.onclipboard = null; } };
+    return { send, paste, close() { events.abort(); finishCopy(); client.onclipboard = null; } };
   }
 
   globalThis.UmekoRemoteClipboard = { bind };

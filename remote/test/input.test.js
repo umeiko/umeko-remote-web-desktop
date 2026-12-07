@@ -32,3 +32,73 @@ test('real Guacamole mouse and touch events forward movement, clicks and wheel w
     assert.equal(sent.length, count, 'closed connections must not receive pointer events');
   }
 });
+
+test('full-width keys and IME commits are inserted once without intercepting ordinary keys', () => {
+  const context = vm.createContext({ window: {}, setTimeout, clearTimeout });
+  vm.runInContext(readFileSync(new URL('../web/input.js', import.meta.url), 'utf8'), context);
+  const target = () => ({
+    value: '',
+    listeners: new Map(),
+    addEventListener(name, listener) { this.listeners.set(name, listener); },
+    emit(name, detail = {}) {
+      const event = {
+        target: this, defaultPrevented: false, stopped: false, getModifierState: () => false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.stopped = true; },
+        stopImmediatePropagation() { this.stopped = true; },
+        ...detail,
+      };
+      this.listeners.get(name)(event);
+      return event;
+    },
+  });
+  const display = target();
+  const input = target();
+  const sent = [];
+  const reset = context.window.UmekoRemoteInput.bindText(display, input, (text) => { sent.push(text); return true; });
+  const key = (type, options) => display.emit(type, { target: input, code: 'Comma', ...options });
+  assert.equal(key('keydown', { key: ',' }).stopped, false);
+  assert.equal(key('keydown', { key: '，', ctrlKey: true }).stopped, false);
+  assert.equal(key('keydown', { key: '，' }).defaultPrevented, true);
+  assert.equal(key('keypress', { key: '，' }).stopped, true);
+  assert.equal(key('keyup', { key: ',' }).stopped, true);
+  assert.equal(key('keyup', { key: ',' }).stopped, false);
+  input.emit('compositionstart');
+  input.emit('input', { data: '候选', isComposing: true });
+  assert.equal(key('keydown', { key: '，', isComposing: true }).stopped, false);
+  input.emit('compositionend', { data: '你好。' });
+  input.emit('input', { data: '你好。' });
+  input.emit('input', { data: '！' });
+  input.emit('compositionstart');
+  reset();
+  assert.equal(key('keydown', { key: '「' }).stopped, true);
+  assert.deepEqual(sent, ['，', '你好。', '！', '「']);
+  reset();
+});
+
+test('inserting text uses the remote clipboard and leaves the browser clipboard alone', () => {
+  const sent = [];
+  const context = vm.createContext({
+    AbortController, TextEncoder, Blob, setTimeout, clearTimeout,
+    document: new EventTarget(), window: new EventTarget(),
+    navigator: { clipboard: { writeText() { assert.fail('Should not write to the browser clipboard'); } } },
+    Guacamole: {
+      StringWriter: class {
+        sendText(text) { sent.push(text); }
+        sendEnd() { sent.push('end'); }
+      },
+    },
+  });
+  vm.runInContext(readFileSync(new URL('../web/clipboard.js', import.meta.url), 'utf8'), context);
+  const bridge = context.UmekoRemoteClipboard.bind({
+    display: new EventTarget(), ready: () => true,
+    client: {
+      createClipboardStream() { sent.push('clipboard'); },
+      sendKeyEvent(pressed, keysym) { sent.push([pressed, keysym]); },
+    },
+    resetKeys() { sent.push('reset'); },
+  });
+  assert.equal(bridge.paste('【好！】'), true);
+  assert.deepEqual(sent, ['clipboard', '【好！】', 'end', 'reset', [1, 0xffe3], [1, 0x76], [0, 0x76], [0, 0xffe3]]);
+  bridge.close();
+});
