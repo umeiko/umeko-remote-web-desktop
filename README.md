@@ -1,9 +1,10 @@
 # Umeko Remote Web Desktop
 
-面向个人电脑的私人远程工作台：出差时通过自己的网站和服务器，连接家中的电脑。电脑端主动建立 WSS 连接，无需家庭公网 IP 或路由器端口映射。
+私人远程工作台支持多台 Linux 电脑和服务器。设备主动连入同一个 HTTPS 网关，通过浏览器选中目标后即可使用远程桌面、SSH 和文件管理。
 
 ## 功能
 
+- **多设备**：管理员用公钥登记设备，工作台显示每台设备的在线状态、SSH 和 RDP 状态。每台设备的连接和授权独立。
 - **密钥登录**：Ed25519 挑战签名，登录私钥留在浏览器本地；一次性连接票据和最长 8 小时会话。
 - **网页桌面**：通过 Apache Guacamole 与本机 xrdp 连接，支持键鼠、触摸、全屏、双向文字剪贴板和拼音输入法切换。顶栏提供链路指标、自动压缩画质、手动分辨率和断线自动重连。
 - **局域网入口**：可在家中电脑上配置独立 HTTPS 入口，使用原有管理员公钥验证，直接连接本机的 RDP 与 SSH。
@@ -20,6 +21,9 @@
 - 出差设备：支持 Ed25519 Web Crypto 的现代浏览器；原生 SSH 隧道工具需 Node.js 22.13+。
 
 ## 安装与配置
+
+已有网关时，可直接从 [GitHub Releases](https://github.com/umeiko/umeko-remote-web-desktop/releases) 下载 Linux ARM64 或 AMD64 连接器，按 [新增设备](docs/guide.md#新增-linux-设备) 安装无图形 systemd 服务。
+
 
 ```bash
 git clone https://github.com/umeiko/umeko-remote-web-desktop.git
@@ -53,7 +57,7 @@ python3 remote/desktop.py ~/.config/umeko-remote/agent.json
 python3 remote/service.py enable --config ~/.config/umeko-remote/agent.json
 ```
 
-网页使用 `admin.umeko-key` 登录。网页 SSH 和文件管理需要额外配置专用 SSH 密钥及家中电脑的主机指纹；未配置时，这两个入口禁用，网页桌面与原生 SSH 隧道仍可使用。
+网页使用 `admin.umeko-key` 登录。网页 SSH 和文件管理按设备配置专用 SSH 密钥及目标设备的主机指纹。具备相应本机服务的设备，在登记公钥后即可使用网页桌面和原生 SSH 隧道。
 
 ## 项目结构
 
@@ -61,7 +65,7 @@ python3 remote/service.py enable --config ~/.config/umeko-remote/agent.json
 | --- | --- |
 | `remote/server.js`、`auth.js`、`keys.js` | 云端入口、工作台认证和密钥生成 |
 | `remote/guacamole.js`、`tools.js` | 桌面协议、网页 SSH 和 SFTP |
-| `remote/agent.js` | 家中电脑的主动 WSS 连接器 |
+| `remote/agent.js` | 设备的主动 WSS 连接器 |
 | `remote/desktop.py`、`service.py` | 本地控制面板与 systemd 自启动 |
 | `remote/client.js` | 出差设备使用的独立 SSH 隧道客户端 |
 | `remote/web/` | 工作台、网页桌面、终端与文件管理界面 |

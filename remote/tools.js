@@ -34,11 +34,15 @@ const call = (object, name, ...args) => new Promise((resolve, reject) => {
 // SSH is carried by the existing outbound connector; no new listening ports.
 // The dedicated credential and pinned home host key stay on the cloud server.
 export async function registerRemoteTools(context) {
-  const { app, base, config, getSession, checkOrigin, rateLimit, openChannel, issueTicket, takeTicket, track, firstMessage } = context;
-  const setting = config.webSsh;
-  const enabled = !!setting;
-  const privateKey = enabled ? await readFile(setting.privateKeyFile) : null;
-  if (enabled && (!setting.username || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(setting.hostKeySha256 || ''))) throw new Error('Web SSH requires a username and pinned SHA256 host key');
+  const { app, base, webSsh, getSession, checkOrigin, rateLimit, selectDevice, requireOnline,
+    openChannel, issueTicket, takeTicket, track, firstMessage } = context;
+  const settings = new Map();
+  for (const [id, setting] of webSsh) {
+    if (!setting?.username || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(setting.hostKeySha256 || '')) {
+      throw new Error('Web SSH requires a username and pinned SHA256 host key');
+    }
+    settings.set(id, { ...setting, privateKey: await readFile(setting.privateKeyFile) });
+  }
   const connections = new Map();
   function retire(state, code = 1012) {
     if (state.disposed) return;
@@ -48,27 +52,32 @@ export async function registerRemoteTools(context) {
     state.client.destroy(); state.channel?.destroy();
   }
   function endSession(id) {
-    const state = connections.get(id);
-    if (state) retire(state, 1008);
+    for (const state of connections.values()) if (state.sessionId === id) retire(state, 1008);
   }
-  function disconnect() { for (const state of connections.values()) retire(state); }
+  function disconnect(deviceId) {
+    for (const state of connections.values()) if (state.deviceId === deviceId) retire(state);
+  }
   const usable = (stream) => !stream || (!stream.destroyed && !stream.readableEnded && !stream.writableEnded);
-  async function connection(id) {
-    if (!enabled) throw error('此主机尚未配置网页 SSH 和文件管理', 409);
+  async function connection(sessionId, deviceId) {
+    const setting = settings.get(deviceId);
+    if (!setting) throw error('此设备尚未配置网页 SSH 和文件管理', 409);
+    selectDevice(deviceId);
+    requireOnline(deviceId);
+    const id = `${sessionId}:${deviceId}`;
     const previous = connections.get(id);
     if (previous) {
       if (!previous.disposed && usable(previous.channel) && usable(previous.sftp)) return previous.ready;
       retire(previous);
     }
     const client = new ssh2.Client();
-    const state = { id, client, channel: null, sftp: null, ready: null, disposed: false, sockets: new Set() };
+    const state = { id, sessionId, deviceId, username: setting.username, client, channel: null, sftp: null, ready: null, disposed: false, sockets: new Set() };
     connections.set(id, state);
     const closed = () => retire(state);
     client.on('error', closed);
     client.once('end', closed); client.once('close', closed);
     state.ready = (async () => {
       try {
-        state.channel = await openChannel('ssh');
+        state.channel = await openChannel('ssh', deviceId);
         if (state.disposed) { state.channel.destroy(); throw error('登录已结束', 401); }
         state.channel.once('end', closed); state.channel.once('close', closed); state.channel.once('error', closed);
         if (!usable(state.channel)) throw error('本机 SSH 连接已断开', 503);
@@ -77,7 +86,7 @@ export async function registerRemoteTools(context) {
           const done = (err) => { clearTimeout(timer); client.off('error', failed); client.off('close', failed); err ? reject(error('SSH 验证失败，请检查本机连接或专用密钥', 503)) : resolve(); };
           const failed = () => done(true);
           client.once('ready', () => done()); client.once('error', failed); client.once('close', failed);
-          client.connect({ sock: state.channel, username: setting.username, privateKey,
+          client.connect({ sock: state.channel, username: setting.username, privateKey: setting.privateKey,
             algorithms: { serverHostKey: ['ssh-ed25519'] },
             hostVerifier: (key) => `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}` === setting.hostKeySha256,
             keepaliveInterval: 15000, keepaliveCountMax: 3, readyTimeout: 15000 });
@@ -94,14 +103,14 @@ export async function registerRemoteTools(context) {
   async function withFiles(request, fn) {
     const { id } = getSession(request);
     rateLimit(request, 'files', 180);
-    try { const { sftp } = await connection(id); return await fn(sftp); }
+    try { const state = await connection(id, selectDevice(request.query?.deviceId ?? request.body?.deviceId)); return await fn(state.sftp, state.username); }
     catch (err) { throw fileError(err); }
   }
-  app.get(`${base}/api/files`, async (request) => withFiles(request, async (sftp) => {
+  app.get(`${base}/api/files`, async (request) => withFiles(request, async (sftp, username) => {
     const path = request.query.path ? remotePath(request.query.path) : await call(sftp, 'realpath', '.');
     const canonical = await call(sftp, 'realpath', path);
     const entries = await call(sftp, 'readdir', canonical);
-    return { path: canonical, parent: posix.dirname(canonical), username: setting.username,
+    return { path: canonical, parent: posix.dirname(canonical), username,
       entries: entries.filter((e) => !['.', '..'].includes(e.filename)).slice(0, 10000).map(({ filename, attrs }) => ({
         name: filename, directory: attrs.isDirectory(), symlink: attrs.isSymbolicLink(), size: attrs.size, modified: attrs.mtime * 1000,
       })).sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, 'zh-CN')), truncated: entries.length > 10000 };
@@ -146,8 +155,10 @@ export async function registerRemoteTools(context) {
   }));
   app.post(`${base}/api/terminal-ticket`, async (request) => {
     const session = getSession(request); rateLimit(request, 'terminal', 20);
-    if (!enabled) throw error('尚未配置网页 SSH', 409);
-    return { ticket: issueTicket({ role: 'terminal', sessionId: session.id }) };
+    const deviceId = selectDevice(request.body?.deviceId);
+    if (!settings.has(deviceId)) throw error('此设备尚未配置网页 SSH', 409);
+    requireOnline(deviceId);
+    return { ticket: issueTicket({ role: 'terminal', sessionId: session.id, deviceId }) };
   });
   app.get(`${base}/ws/terminal`, { websocket: true }, (socket, request) => {
     try { checkOrigin(request); getSession(request); rateLimit(request, 'terminal-ws', 30); } catch { return socket.close(1008); }
@@ -158,14 +169,14 @@ export async function registerRemoteTools(context) {
         const credentials = takeTicket(ticket, 'terminal');
         if (credentials.sessionId !== getSession(request).id) throw error('Invalid session', 401);
         track(socket, credentials.sessionId);
-        const state = await connection(credentials.sessionId);
+        const state = await connection(credentials.sessionId, credentials.deviceId);
         const { client } = state;
         if (closed || state.disposed) return;
         state.sockets.add(socket); socket.once('close', () => state.sockets.delete(socket));
         const dimension = (n, fallback) => Number.isInteger(n) ? Math.min(500, Math.max(2, n)) : fallback;
         shell = await call(client, 'shell', { term: 'xterm-256color', cols: dimension(cols, 100), rows: dimension(rows, 30) });
         if (closed) return shell.destroy();
-        socket.send(JSON.stringify({ type: 'ready', username: setting.username }));
+        socket.send(JSON.stringify({ type: 'ready', username: state.username }));
         const send = (data) => {
           if (socket.readyState !== 1) return;
           outstanding += data.length;
@@ -192,5 +203,6 @@ export async function registerRemoteTools(context) {
       } catch { if (socket.readyState === 1) { socket.send(JSON.stringify({ type: 'error', message: 'SSH 连接失败，请检查本机连接器和 SSH 服务' })); socket.close(1011); } }
     });
   });
-  return { enabled, endSession, disconnect, close: disconnect };
+  return { enabled: (id) => settings.has(id), endSession, disconnect,
+    close() { for (const state of connections.values()) retire(state); } };
 }

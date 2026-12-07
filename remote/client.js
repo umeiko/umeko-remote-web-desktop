@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { once } from 'node:events';
 
-export async function openSshTunnel({ url, identity: identityPath, port = 2222, allowLocal = false, log = console.log }) {
+export async function openSshTunnel({ url, identity: identityPath, port = 2222, deviceId, allowLocal = false, log = console.log }) {
   const parsed = new URL(url);
   if (parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('无效的站点地址');
   if (parsed.protocol !== 'https:' && !(allowLocal && parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1')) throw new Error('请使用 HTTPS 地址');
@@ -28,6 +28,25 @@ export async function openSshTunnel({ url, identity: identityPath, port = 2222, 
   const { expires } = await response.json();
   const cookie = response.headers.getSetCookie()[0]?.split(';')[0];
   if (!cookie) throw new Error('没有收到安全会话');
+  const target = await (async () => {
+    try {
+      const status = await fetch(`${base}/api/status`, { headers: { cookie }, signal: AbortSignal.timeout(15000), redirect: 'error' });
+      if (!status.ok) throw new Error(`无法查询设备 (${status.status})`);
+      const { devices } = await status.json();
+      if (!Array.isArray(devices)) {
+        if (deviceId) throw new Error('网关尚未支持指定设备');
+        return null;
+      }
+      const selected = deviceId ? devices.find((device) => device.id === deviceId) : devices.length === 1 ? devices[0] : null;
+      if (!selected) throw new Error(deviceId ? '未找到指定设备' :
+        devices.length ? `请用 --device 指定设备 ID：
+${devices.map((device) => `${device.id}  ${device.name}`).join('\n')}` : '没有已登记设备');
+      return selected;
+    } catch (error) {
+      await api('/api/logout', {}, cookie).catch(() => {});
+      throw error;
+    }
+  })();
   const connections = new Set();
   const server = net.createServer({ pauseOnConnect: true }, (tcp) => {
     tcp.setKeepAlive(true, 15000);
@@ -37,7 +56,7 @@ export async function openSshTunnel({ url, identity: identityPath, port = 2222, 
     tcp.once('close', () => { ws?.close(); connections.delete(tcp); });
     connections.add(tcp);
     (async () => {
-      const { ticket } = await (await api('/api/ssh-ticket', {}, cookie)).json();
+      const { ticket } = await (await api('/api/ssh-ticket', target ? { deviceId: target.id } : {}, cookie)).json();
       if (tcp.destroyed) return;
       ws = new WebSocket(`${base.replace(/^http/, 'ws')}/ws/ssh`);
       ws.binaryType = 'arraybuffer';
@@ -78,8 +97,11 @@ export async function openSshTunnel({ url, identity: identityPath, port = 2222, 
   });
   const listening = new Promise((resolve, reject) => { server.once('error', reject); server.listen(Number(port), '127.0.0.1', resolve); });
   await listening;
-  log(`SSH 隧道已就绪：ssh -p ${server.address().port} -o HostKeyAlias=umeko-home umeko@127.0.0.1`);
-  log('保留此窗口；关闭窗口即关闭隧道。仍需使用家中电脑的 SSH 密钥或密码。');
+  const alias = target ? `umeko-${target.id}` : 'umeko-home';
+  const username = /^[a-zA-Z0-9_.-]+$/.test(target?.desktopUser || '') ? target.desktopUser : 'your-user';
+  if (target) log(`目标设备：${target.name}`);
+  log(`SSH 隧道已就绪：ssh -p ${server.address().port} -o HostKeyAlias=${alias} ${username}@127.0.0.1`);
+  log('保留此窗口；关闭窗口即关闭隧道。仍需使用目标设备的 SSH 密钥或密码。');
   const stop = async () => {
     clearTimeout(expiry);
     for (const tcp of connections) tcp.destroy();
@@ -95,11 +117,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2);
   const option = (name, fallback) => { const at = args.indexOf(name); return at < 0 ? fallback : args[at + 1]; };
   if (!option('--identity')) {
-    console.log('用法：node umeko-remote.mjs --identity /path/admin.umeko-key [--url https://umekolab.cn/remote] [--port 2222]');
+    console.log('用法：node umeko-remote.mjs --identity /path/admin.umeko-key [--url https://umekolab.cn/remote] [--device DEVICE_ID] [--port 2222]');
     process.exit(1);
   }
   try {
-    const { stop } = await openSshTunnel({ url: option('--url', 'https://umekolab.cn/remote'), identity: option('--identity'), port: option('--port', 2222) });
+    const { stop } = await openSshTunnel({ url: option('--url', 'https://umekolab.cn/remote'), identity: option('--identity'), port: option('--port', 2222), deviceId: option('--device') });
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop().then(() => process.exit(0)));
   } catch (error) { console.error(error.message); process.exit(1); }
 }

@@ -64,3 +64,16 @@ body.tools-open{overflow:hidden}.tool-view{position:fixed;inset:0;z-index:2000;b
   .desktop-settings-panel select { font-size:16px }
   #desktop-network-brief { display:none }
 }
+
+.device-card .device-heading { margin:0; text-align:left; font-size:15px }
+.device-picker { display:grid; gap:8px; margin:20px 0 10px; color:var(--muted); font-size:12px }
+.device-picker select {
+  min-width:0; width:100%; padding:10px 12px; font:inherit; font-size:14px;
+  background:#12161a; color:var(--text); border:1px solid #41464e; border-radius:6px;
+}
+.device-picker select:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.device-admin { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:12px }
+.device-admin .secondary { min-height:34px; padding:6px 12px }
+.device-card h2, #desktop-target, #terminal-title, #files-title { overflow-wrap:anywhere }
+#desktop-name { max-width:22ch; overflow:hidden; text-overflow:ellipsis }
+#device-error { color:#ffd0cb }

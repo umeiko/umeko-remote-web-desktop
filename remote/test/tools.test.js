@@ -23,9 +23,12 @@ async function identity(directory, name) {
   return { id, publicKey, path, identity: await loadIdentity(path) };
 }
 async function until(fn) { for (let i = 0; i < 150; i++) { if (await fn()) return; await delay(20); } throw new Error('Timed out'); }
-async function fixture(t, wrongPin = false) {
+async function fixture(t, wrongPin = false, multiple = false) {
   const directory = await mkdtemp(join(os.tmpdir(), 'umeko-web-tools-')), home = join(directory, 'home'); await mkdir(home);
   const admin = await identity(directory, 'admin'), device = await identity(directory, 'device');
+  const second = multiple ? await identity(directory, 'second') : null;
+  const otherHome = join(directory, 'other-home');
+  if (second) await mkdir(otherHome);
   const sshPath = join(directory, 'ssh-key'), hostPath = join(directory, 'host-key');
   for (const path of [sshPath, hostPath]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
   const hostKey = await readFile(hostPath);
@@ -34,7 +37,12 @@ async function fixture(t, wrongPin = false) {
   const peers = new Set(); let resized;
   const ssh = new ssh2.Server({ hostKeys: [hostKey] }, (peer) => {
     peers.add(peer); peer.on('error', () => {}); peer.on('close', () => peers.delete(peer));
-    peer.on('authentication', (ctx) => ctx.method === 'publickey' ? ctx.accept() : ctx.reject());
+    let account;
+    peer.on('authentication', (ctx) => {
+      if (ctx.method !== 'publickey') return ctx.reject();
+      account = ctx.username;
+      ctx.accept();
+    });
     peer.on('ready', () => peer.on('session', (accept) => {
       const session = accept();
       session.on('pty', (accept) => accept());
@@ -45,7 +53,7 @@ async function fixture(t, wrongPin = false) {
         const ok = ssh2.utils.sftp.STATUS_CODE.OK;
         const status = (id, err) => sftp.status(id, err ? err.code === 'ENOENT' ? 2 : err.code === 'EACCES' ? 3 : 4 : ok);
         const run = (id, fn) => Promise.resolve().then(fn).catch((err) => status(id, err));
-        sftp.on('REALPATH', (id, path) => run(id, async () => sftp.name(id, [{ filename: await realpath(path === '.' ? home : path), longname: '', attrs: {} }])));
+        sftp.on('REALPATH', (id, path) => run(id, async () => sftp.name(id, [{ filename: await realpath(path === '.' ? (account === 'other' ? otherHome : home) : path), longname: '', attrs: {} }])));
         sftp.on('STAT', (id, path) => run(id, async () => sftp.attrs(id, await stat(path))));
         sftp.on('LSTAT', (id, path) => run(id, async () => sftp.attrs(id, await lstat(path))));
         sftp.on('OPENDIR', (id, path) => run(id, async () => {
@@ -69,15 +77,18 @@ async function fixture(t, wrongPin = false) {
   const reservation = net.createServer(); reservation.listen(0, '127.0.0.1'); await once(reservation, 'listening');
   const port = reservation.address().port; await new Promise((resolve) => reservation.close(resolve));
   const origin = `http://127.0.0.1:${port}`;
-  const app = await createRemoteServer({ origin, adminKeys: [admin], device, logger: false, webSsh: { username: 'test', privateKeyFile: sshPath, hostKeySha256: wrongPin ? 'SHA256:' + 'A'.repeat(43) : pin } });
+  const webSsh = { username: 'test', privateKeyFile: sshPath, hostKeySha256: wrongPin ? 'SHA256:' + 'A'.repeat(43) : pin };
+  const devices = second ? [{ ...second, webSsh: { ...webSsh, username: 'other' } }] : [];
+  const app = await createRemoteServer({ origin, adminKeys: [admin], device, devices, logger: false, webSsh });
   await app.listen({ port, host: '127.0.0.1' });
   const base = `${origin}/remote`;
   const login = async (id) => { const { sign } = await import('node:crypto'); const post = (path, data) => fetch(`${base}/api/${path}`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(data) });
     const c = await (await post('challenge', { role: 'admin', keyId: id.id })).json(); const r = await post('verify', { id: c.id, signature: sign(null, Buffer.from(c.challenge), id.identity.privateKey).toString('base64') }); return r.headers.getSetCookie()[0].split(';')[0]; };
   const agentConfig = { url: base, identity: device.path, allowLocal: true, sshPort: ssh.address().port, rdpPort: ssh.address().port };
   let stop = await startAgent(agentConfig, () => {});
-  t.after(async () => { stop(); app.server.closeAllConnections(); await app.close(); for (const peer of peers) peer.end(); ssh.close(); await rm(directory, { recursive: true, force: true }); });
-  return { app, base, origin, home, directory, admin, device, login, peers,
+  const stopSecond = second && await startAgent({ ...agentConfig, identity: second.path }, () => {});
+  t.after(async () => { stop(); if (stopSecond) stopSecond(); app.server.closeAllConnections(); await app.close(); for (const peer of peers) peer.end(); ssh.close(); await rm(directory, { recursive: true, force: true }); });
+  return { app, base, origin, home, otherHome, directory, admin, device, second, login, peers,
     stopAgent() { stop(); }, async restartAgent() { stop = await startAgent(agentConfig, () => {}); }, resized: () => resized };
 }
 
@@ -130,6 +141,31 @@ test('web terminal carries UTF-8, resizes a PTY, rejects ticket replay and close
   const closing = once(socket, 'close');
   await fetch(`${f.base}/api/logout`, { method: 'POST', headers, body: '{}' });
   assert.equal((await closing)[0], 1008);
+});
+
+test('one login gets separate file and terminal connections for two devices', async (t) => {
+  const f = await fixture(t, false, true), cookie = await f.login(f.admin);
+  const headers = { cookie, origin: f.origin };
+  await until(async () => (await (await fetch(`${f.base}/api/status`, { headers })).json()).devices.every((d) => d.online));
+  const files = async (deviceId) => {
+    const response = await fetch(`${f.base}/api/files?deviceId=${deviceId}`, { headers });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await files(f.device.id), second = await files(f.second.id);
+  assert.deepEqual([first.path, first.username], [f.home, 'test']);
+  assert.deepEqual([second.path, second.username], [f.otherHome, 'other']);
+  const ticketResponse = await fetch(`${f.base}/api/terminal-ticket`, { method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ deviceId: f.second.id }) });
+  const { ticket } = await ticketResponse.json();
+  const ws = new WebSocket(`${f.base.replace('http', 'ws')}/ws/terminal`, { headers });
+  t.after(() => ws.terminate());
+  await once(ws, 'open'); ws.send(JSON.stringify({ ticket }));
+  assert.equal(JSON.parse((await once(ws, 'message'))[0]).username, 'other');
+  f.stopAgent();
+  await until(async () => !(await (await fetch(`${f.base}/api/status`, { headers })).json()).device.online);
+  assert.equal(ws.readyState, WebSocket.OPEN);
+  assert.equal((await files(f.second.id)).path, f.otherHome);
 });
 
 test('SSH rejects an untrusted home host key', async (t) => {

@@ -63,7 +63,7 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
   }
   async function connect() {
     if (stopped) return;
-    report('connecting', '正在安全连接 umekolab.cn…');
+    report('connecting', `正在安全连接 ${new URL(base).host}…`);
     try {
       const { ticket } = await loginWithKey(base, identity, 'device');
       if (stopped) return;
@@ -108,8 +108,7 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
   };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const configPath = process.argv[2];
+export async function runAgent(configPath) {
   if (!configPath) throw new Error('用法：node remote/agent.js <连接器配置文件>');
   const config = JSON.parse(await readFile(configPath, 'utf8'));
   if (!config.identity.startsWith('/')) config.identity = resolve(dirname(configPath), config.identity);
@@ -125,4 +124,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   };
   const stop = await startAgent(config, report);
   for (const event of ['SIGINT', 'SIGTERM']) process.on(event, () => { stop(); setTimeout(() => process.exit(0), 100).unref(); });
+}
+
+if (import.meta.url && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await runAgent(process.argv[2]);
 }

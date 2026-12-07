@@ -1,0 +1,28 @@
+[Unit]
+Description=Umeko headless remote connector
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=umeko-remote-agent
+Group=umeko-remote-agent
+ExecStart=/usr/local/bin/umeko-remote-agent run /etc/umeko-remote-agent/agent.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+RuntimeDirectory=umeko-remote-agent
+RuntimeDirectoryMode=0700
+Environment=UMEKO_REMOTE_STATUS_FILE=/run/umeko-remote-agent/status.json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

@@ -2,6 +2,8 @@
 const $ = (id) => document.getElementById(id);
 const base = location.pathname.replace(/\/+$/, '');
 let identity = null, expires = 0, client = null, keyboard = null, noticeTimer;
+let selected = null, deviceList = [], local = false, statusRequest = 0;
+let publicDevice = null, deviceFileRead = 0;
 let pointerCleanup = [], desktop = null, attempt = null, keySelection = 0;
 const textInput = $('desktop-text-input');
 const focusDesktop = () => textInput.focus({ preventScroll: true });
@@ -19,39 +21,138 @@ async function api(path, data) {
   return value;
 }
 function signedOut() {
-  expires = 0; disconnectDesktop(); window.UmekoWorkspace?.reset();
+  ++statusRequest; expires = 0; selected = null; deviceList = [];
+  disconnectDesktop(); UmekoWorkspace.setTarget(null);
   show('loading', false); show('workspace', false); show('login');
-  $('desktop-login').close(); $('clipboard-dialog').close();
+  $('desktop-login').close(); $('clipboard-dialog').close(); $('device-dialog').close(); show('ssh-panel', false);
 }
 function elapsed(seconds) {
   const days = Math.floor(seconds / 86400), hours = Math.floor(seconds % 86400 / 3600), minutes = Math.floor(seconds % 3600 / 60);
   return `${days ? `${days} 天 ` : ''}${hours} 小时 ${minutes} 分钟`;
 }
-async function refresh() {
+function renderDevices() {
+  const selector = $('device-select');
+  const current = [...selector.options].map((option) => [option.value, option.textContent]);
+  const options = deviceList.map(({ id, name, online }) => [id, `${name} · ${online ? '在线' : '离线'}`]);
+  if (JSON.stringify(current) !== JSON.stringify(options)) {
+    selector.replaceChildren(...options.map(([id, label]) => new Option(label, id)));
+  }
+  if ((desktop && !deviceList.some((device) => device.id === desktop.device.id)) ||
+      (selected && !deviceList.some((device) => device.id === selected.id))) {
+    $('desktop-login').close();
+    disconnectDesktop();
+  }
+  selected = deviceList.find((device) => device.id === selected?.id) || deviceList.find((device) => device.online) || deviceList[0] || null;
+  selector.value = selected?.id || '';
+  selector.disabled = !selected;
+  show('device-picker', !local);
+  show('remove-device', !!selected?.managed);
+  $('device-name').textContent = selected?.name || '还没有设备';
+  $('device-host').textContent = selected?.online
+    ? `${local ? '局域网直连 · ' : ''}${selected.status?.hostname || '已建立安全连接'} · ${selected.status?.platform || '正在获取系统信息'}`
+    : selected ? '连接器离线' : '添加设备后启动连接器';
+  $('online-badge').textContent = selected?.online ? '● 在线' : selected ? '○ 离线' : '未登记';
+  $('online-badge').classList.toggle('online', !!selected?.online);
+  $('uptime').textContent = selected?.status ? elapsed(selected.status.uptime) : '—';
+  for (const [service, element] of [['ssh', 'ssh-state'], ['rdp', 'rdp-state']]) {
+    $(element).textContent = selected?.online ? (selected.status?.[service] ? '可连接' : '等待服务') : '—';
+  }
+  $('last-seen').textContent = selected?.online ? '刚刚'
+    : selected?.lastSeen ? new Date(selected.lastSeen).toLocaleString('zh-CN', { hour12: false }) : '尚未连接';
+  $('offline-note').textContent = local ? '此入口通过家庭局域网直连这台电脑。'
+    : !selected ? '每台设备使用独立的公钥登记。'
+    : !selected.online ? '离线可能是设备关机、断网或连接器未启动。'
+    : selected.webTools ? '' : '网页终端和文件管理需要在网关为此设备配置专用 SSH 凭据。';
+  show('offline-note', !!$('offline-note').textContent);
+  $('connect-desktop').disabled = !selected?.online || !selected.status?.rdp;
+  $('show-ssh').disabled = !selected;
+  UmekoWorkspace.setTarget(selected);
+  UmekoWorkspace.setAvailable(selected?.webTools && selected.online && selected.status?.ssh);
+  if (selected) {
+    $('ssh-command').textContent = `node umeko-remote.mjs --identity ./admin.umeko-key --url ${location.origin}${base} --device ${selected.id}`;
+    const username = /^[a-zA-Z0-9_.-]+$/.test(selected.desktopUser) ? selected.desktopUser : 'your-user';
+    $('ssh-connect-command').textContent = `ssh -p 2222 -o HostKeyAlias=umeko-${selected.id} ${username}@127.0.0.1`;
+  } else show('ssh-panel', false);
+}
+async function refresh(preferred) {
+  const request = ++statusRequest;
   try {
     const value = await api('status');
+    if (request !== statusRequest) return;
     expires = value.expires;
     show('loading', false); show('login', false); show('workspace');
-    const { device } = value;
-    $('device-name').textContent = device.name;
-    $('device-host').textContent = device.online ? `${value.local ? '局域网直连 · ' : ''}${device.status?.hostname || '已建立安全连接'} · ${device.status?.platform || '正在获取系统信息'}` : '连接器离线';
-    $('online-badge').textContent = device.online ? '● 在线' : '○ 离线';
-    $('online-badge').classList.toggle('online', device.online);
-    $('uptime').textContent = device.status ? elapsed(device.status.uptime) : '—';
-    $('ssh-state').textContent = device.online ? (device.status?.ssh ? '可连接' : '等待服务') : '—';
-    $('rdp-state').textContent = device.online ? (device.status?.rdp ? '可连接' : '等待服务') : '—';
-    $('last-seen').textContent = device.online ? '刚刚' : device.lastSeen ? new Date(device.lastSeen).toLocaleString('zh-CN', { hour12: false }) : '尚未连接';
-    $('offline-note').textContent = value.local ? '此入口通过家庭局域网直连这台电脑。'
-      : device.online ? '仅在本机连接器运行时允许远程访问。关闭连接器将断开桌面与 SSH 隧道。'
-        : '离线可能是电脑关机、断网或连接器未启动。请提前在本机启动 Umeko 远程连接器。';
-    $('connect-desktop').disabled = !device.online || !device.status?.rdp;
-    UmekoWorkspace.setAvailable(value.webTools && device.online && device.status?.ssh);
+    deviceList = value.devices;
+    local = value.local;
+    if (preferred) selected = deviceList.find((device) => device.id === preferred) || selected;
+    show('device-admin', value.canEnroll);
+    renderDevices();
     $('session-time').textContent = `登录有效至 ${new Date(expires).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
-  } catch (error) {
+  } catch {
+    if (request !== statusRequest) return;
     if (!expires) signedOut();
-    else { $('online-badge').textContent = '状态暂不可用'; $('online-badge').classList.remove('online'); $('connect-desktop').disabled = true; UmekoWorkspace.setAvailable(false); }
+    else {
+      $('online-badge').textContent = '状态暂不可用';
+      $('online-badge').classList.remove('online');
+      $('connect-desktop').disabled = true;
+      UmekoWorkspace.setAvailable(false);
+    }
   }
 }
+$('device-select').addEventListener('change', (event) => {
+  selected = deviceList.find((device) => device.id === event.target.value);
+  renderDevices();
+});
+$('add-device').addEventListener('click', () => {
+  $('device-form').reset(); show('device-error', false);
+  $('device-dialog').showModal();
+});
+$('cancel-device').addEventListener('click', () => $('device-dialog').close());
+$('device-dialog').addEventListener('close', () => {
+  ++deviceFileRead; publicDevice = null; $('device-form').querySelector('[type=submit]').disabled = true;
+});
+$('device-public-file').addEventListener('change', async (event) => {
+  const read = ++deviceFileRead;
+  const button = $('device-form').querySelector('[type=submit]');
+  button.disabled = true; publicDevice = null;
+  show('device-error', false);
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    if (file.size > 2048) throw new Error('公钥文件过大');
+    const value = JSON.parse(await file.text());
+    if (read !== deviceFileRead) return;
+    if (value?.privateKey || typeof value?.publicKey !== 'string') throw new Error('请选择 device-public.json 公钥文件');
+    publicDevice = { id: value.id, publicKey: value.publicKey };
+    $('device-label').value = typeof value.name === 'string' ? value.name : '';
+    button.disabled = false;
+  } catch (error) {
+    if (read !== deviceFileRead) return;
+    $('device-error').textContent = error instanceof SyntaxError ? '公钥文件格式无效' : error.message;
+    show('device-error');
+  }
+});
+$('device-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  if (!publicDevice || !button || button.disabled) return;
+  const read = deviceFileRead;
+  button.disabled = true; show('device-error', false);
+  try {
+    const { id } = await api('devices/register', { ...publicDevice, name: $('device-label').value.trim() });
+    if (read === deviceFileRead) $('device-dialog').close();
+    await refresh(id);
+  } catch (error) {
+    if (read !== deviceFileRead) return;
+    $('device-error').textContent = error.message;
+    show('device-error'); button.disabled = false;
+  }
+});
+$('remove-device').addEventListener('click', async () => {
+  const device = selected;
+  if (!device?.managed || !confirm(`取消「${device.name}」的授权？此设备的连接将断开。`)) return;
+  try { await api('devices/remove', { deviceId: device.id }); await refresh(); }
+  catch (error) { notice(error.message); }
+});
 $('identity').addEventListener('change', async (event) => {
   const selection = ++keySelection;
   identity = null; $('login-button').disabled = true;
@@ -89,9 +190,15 @@ $('login-button').addEventListener('click', async () => {
 $('logout').addEventListener('click', async () => { try { await api('logout', {}); signedOut(); } catch (error) { notice(error.message); } });
 $('show-ssh').addEventListener('click', () => { show('ssh-panel'); $('ssh-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
 $('close-ssh').addEventListener('click', () => show('ssh-panel', false));
-$('ssh-command').textContent = `node umeko-remote.mjs --identity ./admin.umeko-key --url ${location.origin}${base}`;
 $('copy-command').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('ssh-command').textContent); notice('连接命令已复制'); } catch { notice('请手动选中并复制命令'); } });
-$('connect-desktop').addEventListener('click', () => $('desktop-login').showModal());
+function showDesktopLogin() {
+  const target = desktop?.device || selected;
+  if (!target) return;
+  $('desktop-target').textContent = `连接 ${target.name}`;
+  $('desktop-user').value = desktop?.username || target.desktopUser || '';
+  $('desktop-login').showModal();
+}
+$('connect-desktop').addEventListener('click', showDesktopLogin);
 $('cancel-desktop').addEventListener('click', () => { $('desktop-password').value = ''; $('desktop-login').close(); });
 $('desktop-login').addEventListener('close', () => { $('desktop-password').value = ''; });
 
@@ -226,7 +333,7 @@ async function openDesktop(context) {
   desktopState(context.retries ? '正在重新连接本机桌面…' : '正在连接…');
   try {
     const { ticket } = await api('desktop-ticket', {
-      ...current.size, quality: current.quality, username: context.username, password: context.password,
+      ...current.size, deviceId: context.device.id, quality: current.quality, username: context.username, password: context.password,
     });
     if (!context.auto) context.password = '';
     if (attempt !== current) return;
@@ -308,19 +415,22 @@ async function openDesktop(context) {
 
 $('desktop-form').addEventListener('submit', (event) => {
   event.preventDefault();
+  const device = desktop?.device || selected;
+  if (!device) return;
   const context = {
-    username: $('desktop-user').value, password: $('desktop-password').value,
+    device, username: $('desktop-user').value, password: $('desktop-password').value,
     auto: $('desktop-auto').checked, mode: $('desktop-quality').value, tier: 0, retries: 0,
   };
   $('desktop-password').value = '';
   $('desktop-login').close();
   disconnectDesktop(); show('desktop-view');
   desktop = context;
+  $('desktop-name').textContent = device.name; $('desktop-name').title = device.name;
   document.body.classList.add('remote-open'); $('workspace').inert = true;
   context.size = desktopSize();
   openDesktop(context);
 });
-$('desktop-retry').addEventListener('click', () => $('desktop-login').showModal());
+$('desktop-retry').addEventListener('click', showDesktopLogin);
 $('desktop-quality').addEventListener('change', () => {
   if (!desktop) return;
   desktop.mode = $('desktop-quality').value;

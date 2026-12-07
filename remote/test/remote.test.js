@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import net from 'node:net';
 import { once } from 'node:events';
+import { execFileSync, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { createRemoteServer } from '../server.js';
+import { loadDevices } from '../devices.js';
 import { keyId, loadIdentity, loginWithKey } from '../auth.js';
 import { startAgent } from '../agent.js';
 import { openSshTunnel } from '../client.js';
@@ -28,14 +30,15 @@ async function fixture(t, extra = {}) {
   const reservation = net.createServer(), port = await listen(reservation);
   await new Promise((resolve) => reservation.close(resolve));
   const origin = `http://127.0.0.1:${port}`, base = `${origin}/remote`;
-  const app = await createRemoteServer({ origin, adminKeys: [admin], device, logger: false, heartbeatMs: 100, ...extra });
+  const stateFile = `${directory}/state.json`;
+  const app = await createRemoteServer({ origin, adminKeys: [admin], device, stateFile, logger: false, heartbeatMs: 100, ...extra });
   await app.listen({ port, host: '127.0.0.1' });
   t.after(async () => { await app.close(); await rm(directory, { recursive: true, force: true }); });
   const post = (path, data, cookie, customOrigin = origin) => fetch(`${base}/api/${path}`, {
     method: 'POST', headers: { origin: customOrigin, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, body: JSON.stringify(data),
   });
   const status = (cookie) => fetch(`${base}/api/status`, { headers: cookie ? { cookie } : {} });
-  return { directory, app, origin, base, post, status, admin, device };
+  return { directory, stateFile, app, origin, base, post, status, admin, device };
 }
 
 test('key authentication rejects cross-origin access, wrong keys, replay and role confusion', async (t) => {
@@ -83,6 +86,76 @@ test('connector status, native SSH traffic and disconnect cleanup work through o
   await closed;
   await until(async () => !(await (await f.status(cookie)).json()).device.online);
   assert.equal((await f.post('ssh-ticket', {}, cookie)).status, 409);
+});
+
+test('registered connectors coexist, isolate tunnels and revoke only the selected device', async (t) => {
+  const f = await fixture(t);
+  const other = await key(f.directory, 'arm');
+  const { cookie } = await loginWithKey(f.base, f.admin.identity);
+  const enrollment = { id: other.id, name: 'ARM 服务器', publicKey: other.publicKey };
+  await assert.rejects(loginWithKey(f.base, other.identity, 'device'), /401/);
+  assert.equal((await f.post('devices/register', enrollment)).status, 401);
+  assert.equal((await f.post('devices/register', { ...enrollment, privateKey: 'not-a-public-key' }, cookie)).status, 400);
+  const results = await Promise.all([f.post('devices/register', enrollment, cookie), f.post('devices/register', enrollment, cookie)]);
+  assert.deepEqual(results.map((response) => response.status).sort(), [201, 409]);
+  const saved = await loadDevices({ adminKeys: [f.admin], device: f.device, stateFile: f.stateFile });
+  assert.equal(saved.entries.get(other.id).name, enrollment.name);
+
+  async function connectDevice(device, text) {
+    const endpoint = net.createServer((socket) => socket.on('data', (bytes) => socket.write(text + bytes.toString())));
+    const port = await listen(endpoint);
+    const stop = await startAgent({ url: f.base, identity: device.path, allowLocal: true, sshPort: port, rdpPort: port }, () => {});
+    t.after(() => { stop(); endpoint.close(); });
+  }
+  await connectDevice(f.device, 'home:');
+  await connectDevice(other, 'arm:');
+  const readStatus = async () => (await (await f.status(cookie)).json()).devices;
+  await until(async () => (await readStatus()).filter((entry) => entry.online && entry.status?.ssh).length === 2);
+  assert.equal((await f.post('ssh-ticket', {}, cookie)).status, 409);
+  assert.equal((await f.post('desktop-ticket', { deviceId: 'unknown' }, cookie)).status, 404);
+  await assert.rejects(openSshTunnel({ url: f.base, identity: f.admin.path, port: 0, allowLocal: true }), /--device/);
+  async function tunnel(device, prefix) {
+    const instance = await openSshTunnel({ url: f.base, identity: f.admin.path, deviceId: device.id, port: 0, allowLocal: true, log: () => {} });
+    t.after(() => instance.stop());
+    const peer = net.connect({ host: '127.0.0.1', port: instance.server.address().port });
+    peer.write('ping');
+    assert.equal((await once(peer, 'data'))[0].toString(), prefix + 'ping');
+    return peer;
+  }
+  const [home, arm] = await Promise.all([tunnel(f.device, 'home:'), tunnel(other, 'arm:')]);
+  const ticketBeforeRemoval = await loginWithKey(f.base, other.identity, 'device');
+  const armClosed = once(arm, 'close');
+  assert.equal((await f.post('devices/remove', { deviceId: other.id }, cookie)).status, 200);
+  await armClosed;
+  assert.deepEqual((await readStatus()).map((entry) => entry.id), [f.device.id]);
+  home.write('again');
+  assert.equal((await once(home, 'data'))[0].toString(), 'home:again');
+  home.end();
+  await assert.rejects(loginWithKey(f.base, other.identity, 'device'), /401/);
+  const reloaded = await loadDevices({ adminKeys: [f.admin], device: f.device, stateFile: f.stateFile });
+  assert.equal(reloaded.entries.has(other.id), false);
+  assert.equal((await f.post('devices/register', enrollment, cookie)).status, 201);
+  const ws = new WebSocket(`${f.base.replace('http', 'ws')}/ws/device`);
+  t.after(() => ws.terminate());
+  await once(ws, 'open'); ws.send(JSON.stringify({ ticket: ticketBeforeRemoval.ticket }));
+  assert.equal((await once(ws, 'close'))[0], 1008);
+});
+
+test('connector executable initializes a key and connects in headless mode', { skip: !process.env.UMEKO_AGENT_TEST_BINARY }, async (t) => {
+  const f = await fixture(t);
+  const bin = process.env.UMEKO_AGENT_TEST_BINARY;
+  const directory = `${f.directory}/native`;
+  execFileSync(bin, ['init', directory, 'https://gateway.example/remote', 'Native connector']);
+  const configPath = `${directory}/agent.json`;
+  const config = JSON.parse(await readFile(configPath, 'utf8'));
+  const identity = JSON.parse(await readFile(`${directory}/device-public.json`, 'utf8'));
+  assert.deepEqual(Object.keys(identity).sort(), ['id', 'name', 'publicKey']);
+  const { cookie } = await loginWithKey(f.base, f.admin.identity);
+  assert.equal((await f.post('devices/register', identity, cookie)).status, 201);
+  await writeFile(configPath, JSON.stringify({ ...config, url: f.base, allowLocal: true }));
+  const agent = spawn(bin, ['run', configPath], { stdio: ['ignore', 'ignore', 'inherit'] });
+  t.after(() => { if (agent.exitCode === null) { agent.kill(); return once(agent, 'exit'); } });
+  await until(async () => (await (await f.status(cookie)).json()).devices.some((device) => device.id === identity.id && device.online && device.status));
 });
 
 test('one-time SSH tickets cannot be replayed and logout closes active tunnels', async (t) => {
@@ -133,11 +206,14 @@ test('desktop performs guacd handshake, relays the RDP port and handles internal
   const guacdPort = await listen(guacd);
   const f = await fixture(t, { guacdPort });
   t.after(() => { for (const peer of peers) peer.destroy(); rdp.close(); guacd.close(); });
-  const stop = await startAgent({ url: f.base, identity: f.device.path, allowLocal: true, sshPort: rdpPort, rdpPort }, () => {});
-  t.after(stop);
+  const target = await key(f.directory, 'desktop-target');
   const { cookie } = await loginWithKey(f.base, f.admin.identity);
-  await until(async () => (await (await f.status(cookie)).json()).device.online);
-  const { ticket } = await (await f.post('desktop-ticket', { username: 'umeko', password: '', width: 1024, height: 768, quality: 52 }, cookie)).json();
+  assert.equal((await f.post('devices/register', { id: target.id, publicKey: target.publicKey, name: 'RDP target' }, cookie)).status, 201);
+  const stop = await startAgent({ url: f.base, identity: target.path, allowLocal: true, sshPort: rdpPort, rdpPort }, () => {});
+  t.after(stop);
+  await until(async () => (await (await f.status(cookie)).json()).devices.find((device) => device.id === target.id)?.online);
+  assert.equal((await f.post('desktop-ticket', { deviceId: f.device.id }, cookie)).status, 409);
+  const { ticket } = await (await f.post('desktop-ticket', { deviceId: target.id, username: 'umeko', password: '', width: 1024, height: 768, quality: 52 }, cookie)).json();
   const socket = new WebSocket(`${f.base.replace('http', 'ws')}/ws/desktop`, { headers: { cookie, origin: f.origin } });
   t.after(() => socket.terminate());
   let output = '';

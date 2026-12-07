@@ -7,37 +7,68 @@
 1. 在家中电脑打开 **Umeko 远程连接器**。点击“开启开机自启动”，以后开机会自动建立连接，无需显示器或登录桌面。
 2. 电脑需要持续供电、联网，并避免自动休眠。连接器不能从关机状态启动电脑。
 3. 在出差设备打开工作台，选择自己的 `admin.umeko-key` 文件登录。
-4. 工作台显示在线状态、系统运行时间，以及 SSH、桌面服务状态。
-5. 点击“连接桌面”，输入家中电脑的系统账号和密码；也可将密码留空，在 xrdp 登录画面中输入。
+4. 在「连接目标」选择设备。工作台显示所选设备的在线状态、系统运行时间，以及 SSH、桌面服务状态。
+5. 点击“连接桌面”，输入目标设备的系统账号和密码；也可将密码留空，在 xrdp 登录画面中输入。
 6. 使用完毕后断开桌面并退出工作台。本机点击“断开”会关闭全部反向连接。开启自启动后，关闭窗口仍保持后台连接；未开启时关闭窗口会断开。
 
 离线表示连接器不可达，可能是关机、断网、休眠或连接器未运行。页面不会把“离线”直接解释成“已关机”。网络恢复后，连接器自动重连。
 
 浏览器内的桌面由已有的 **xrdp** 服务提供，可能是单独的图形会话，不保证与物理显示器上的桌面相同。工作台支持键盘、鼠标、触摸、全屏和文本剪贴板。远程 MATE 会话独立启动 Fcitx5 拼音输入法；点击桌面工具栏“中/英”或按 Ctrl + 空格切换，输入拼音后用空格选择候选词。网页“键盘”输入框也支持在出差设备上输入中文后发送。
 
+## 新增 Linux 设备
+
+每台设备单独生成 Ed25519 设备密钥。登录工作台后，使用「添加设备」选择该机器生成的 `device-public.json`。可以改显示名称，之后网关就会接受该设备的签名握手。这样登记的设备可在网页取消授权。网关会立即关闭该设备的桌面、SSH 和文件连接。原配置里的设备继续使用原来的密钥与名称。
+
+从 [GitHub Releases](https://github.com/umeiko/umeko-remote-web-desktop/releases) 下载与设备架构匹配的压缩包和同版本的 `SHA256SUMS`。Linux `aarch64` 对应 `arm64`，`x86_64` 对应 `amd64`。连接器包含 Node.js 运行时，系统需要 glibc 2.28 或更新版本和 systemd。
+
+以下命令以 ARM64 包为例。将网关 URL 和设备名称替换为实际值。
+
+```bash
+grep '  umeko-remote-agent-linux-arm64.tar.gz$' SHA256SUMS | sha256sum -c -
+mkdir -p umeko-remote-install
+tar -xzf umeko-remote-agent-linux-arm64.tar.gz -C umeko-remote-install
+cd umeko-remote-install
+sudo install -m 0755 umeko-remote-agent /usr/local/bin/umeko-remote-agent
+getent passwd umeko-remote-agent >/dev/null || sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin umeko-remote-agent
+sudo install -d -m 0700 -o umeko-remote-agent -g umeko-remote-agent /etc/umeko-remote-agent
+sudo -u umeko-remote-agent /usr/local/bin/umeko-remote-agent init /etc/umeko-remote-agent https://your-domain.example/remote 'ARM 服务器'
+sudo install -m 0644 umeko-remote-agent.service /etc/systemd/system/umeko-remote-agent.service
+```
+
+将 `/etc/umeko-remote-agent/device-public.json` 交给网关管理员登记。私钥 `device.umeko-key` 留在本机。登记后启用服务。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now umeko-remote-agent.service
+sudo systemctl status umeko-remote-agent.service --no-pager
+sudo journalctl -u umeko-remote-agent.service -n 30 --no-pager
+```
+
+连接器默认探测本机回环的 SSH 22 和 RDP 3389，可通过 `agent.json` 修改端口。已有 SSH 服务可用于原生 SSH 隧道。网页桌面需要目标设备运行 xrdp，并配置能在无显示器时启动的 Linux 桌面会话。SSH 和 xrdp 沿用现有账户认证，公网只需访问网关的 HTTPS。仅使用 SSH 的服务器可以省略 xrdp。升级已安装的连接器时，替换可执行文件并重启该服务即可。
+
 ## 网页终端与文件管理
 
-使用工作台密钥登录后，点击“网页终端”即可连接家中电脑的系统账号。支持交互式 Shell、终端尺寸调整、中文输入、复制粘贴和 Ctrl C。关闭终端会结束该 Shell；需要长期运行的任务请在 tmux 或 screen 中执行。
+使用工作台密钥登录后，点击“网页终端”即可连接所选设备的系统账号。支持交互式 Shell、终端尺寸调整、中文输入、复制粘贴和 Ctrl C。关闭终端会结束该 Shell；需要长期运行的任务请在 tmux 或 screen 中执行。
 
 点击“管理文件”，或桌面工具栏“文件”，可在电脑的不同目录之间切换。支持输入绝对路径、返回主目录或上一级、显示隐藏文件、新建文件夹、批量选择文件上传和下载。权限与配置的系统用户相同。上传直接流式写入目标目录，使用临时文件并在成功后重命名；同名文件拒绝覆盖，取消或失败会清理临时文件。每个上传文件最多 2 GiB，页面显示上传进度并提供取消按钮。下载也直接流式传输，不保存在云端磁盘。
 
-网页 SSH / SFTP 通过既有连接器的 SSH 通道访问本机，只在云端配置专用 SSH 凭据，并固定验证家中电脑的 Ed25519 SSH 主机指纹。网站登录私钥仍只在浏览器签名。退出或登录到期会关闭网页终端和文件连接。
+网页 SSH / SFTP 通过既有连接器的 SSH 通道访问本机，只在云端配置专用 SSH 凭据，并按设备固定验证 Ed25519 SSH 主机指纹。网站登录私钥仍只在浏览器签名。退出或登录到期会关闭网页终端和文件连接。
 
 ## SSH 与 VS Code
 
 在工作台展开“原生 SSH 连接方法”，下载独立的 `umeko-remote.mjs`。出差设备需要 Node.js 22 或更高版本，不需要安装 npm 依赖。
 
 ```bash
-node umeko-remote.mjs --identity /path/to/admin.umeko-key --url https://your-domain.example/remote
+node umeko-remote.mjs --identity /path/to/admin.umeko-key --url https://your-domain.example/remote --device DEVICE_ID
 ```
 
 隧道工具只监听出差设备的 `127.0.0.1:2222`。保持窗口打开，在另一个终端连接：
 
 ```bash
-ssh -p 2222 -o HostKeyAlias=umeko-home your-user@127.0.0.1
+ssh -p 2222 -o HostKeyAlias=umeko-DEVICE_ID your-user@127.0.0.1
 ```
 
-工作台密钥只授权隧道。SSH 本身仍验证家中电脑原有的 SSH 密钥或系统密码，并使用 SSH 的端到端加密。
+从网页复制的命令包含所选设备 ID。多设备网关要求显式指定目标。每个设备使用独立的 SSH HostKeyAlias。工作台密钥只授权隧道，SSH 仍使用目标设备的原有认证。
 
 VS Code Remote SSH 可使用：
 
@@ -46,7 +77,7 @@ Host umeko-home
     HostName 127.0.0.1
     Port 2222
     User your-user
-    HostKeyAlias umeko-home
+    HostKeyAlias umeko-DEVICE_ID
     # IdentityFile ~/.ssh/your-home-computer-key
 ```
 
@@ -55,8 +86,8 @@ Host umeko-home
 ## 密钥与访问边界
 
 - `admin.umeko-key`：所有者的登录私钥，应提前安全备份到出差设备。文件在浏览器中完成 Ed25519 签名，私钥不会发送给服务器，也不会存入网页本地存储。
-- `device.umeko-key`：家中电脑的连接器私钥，不要携带给其他人。设备身份不能作为网页管理身份登录。
-- 服务器配置保存工作台管理员和连接器身份的公钥；可选的网页 SSH 使用独立的服务凭据。挑战 60 秒有效且只可使用一次；连接票据 30 秒有效且只可使用一次。
+- `device.umeko-key`：单台设备的连接器私钥，留在生成它的机器上。设备身份不能作为网页管理身份登录。
+- 服务器配置保存管理员和可选的固定设备公钥。网页登记的设备公钥保存在 `stateFile` 旁的 `.devices` 文件中；可选的网页 SSH 使用独立的服务凭据。挑战 60 秒有效且只可使用一次；连接票据 30 秒有效且只可使用一次。
 - 管理会话使用 Secure、HttpOnly、SameSite=Strict Cookie，最长 8 小时。退出或到期会关闭该会话的连接。
 - 系统密码仅短暂用于建立当前 RDP 会话，不写入配置、日志或数据库。
 - 管理界面禁止跨站嵌入，API 和浏览器 WebSocket 校验 Origin。设备与 SSH CLI 通过签名身份或一次性票据验证。
@@ -89,24 +120,27 @@ node remote/keys.js /private/path/umeko-remote
   "path": "/remote",
   "port": 3101,
   "guacdPort": 4822,
-  "desktopUser": "your-user",
   "stateFile": "/var/lib/umeko-remote/state.json",
   "adminKeys": [{"id": "ADMIN_KEY_ID", "publicKey": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"}],
-  "device": {"id": "DEVICE_KEY_ID", "publicKey": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n", "name": "家中电脑"}
+  "devices": [{"id": "DEVICE_KEY_ID", "publicKey": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n", "name": "家中电脑", "desktopUser": "your-user"}]
 }
 ```
+
+老版的单设备 `device`、`desktopUser` 和 `webSsh` 配置仍可读取。静态 `devices` 中可同时声明多台设备；配置了 `stateFile` 的公网网关也支持网页登记。
 
 创建独立的 `umeko-remote` 系统账号、配置目录和可写状态目录。将该账号的 home 设置为 `/var/lib/umeko-remote/home`，由该账号持有且权限 700，以便 FreeRDP 写入运行配置。安装 `remote/deploy/` 中的两个 systemd unit。检查 unit 的 Node.js、guacd 和应用路径。两个进程均只监听回环地址：Node.js `127.0.0.1:3101`、guacd `127.0.0.1:4822`。
 
 在项目根目录运行 `npm ci --no-bin-links` 安装依赖，网页静态资源无需构建。
 
-启用网页终端和文件管理时，额外在服务器私密目录生成专用 OpenSSH Ed25519 密钥，将公钥加入家中电脑目标用户的 `~/.ssh/authorized_keys`。建议加 `from="127.0.0.1",restrict,pty` 限制，只允许现有连接器从本机回环接入，禁用端口、Agent 和 X11 转发并允许终端。云端私钥只能由工作台服务账号读取，不加入仓库。配置中添加：
+启用网页终端和文件管理时，额外在服务器私密目录生成专用 OpenSSH Ed25519 密钥，将公钥加入家中电脑目标用户的 `~/.ssh/authorized_keys`。建议加 `from="127.0.0.1",restrict,pty` 限制，只允许现有连接器从本机回环接入，禁用端口、Agent 和 X11 转发并允许终端。云端私钥仅由工作台服务账号读取。静态设备可在 `devices` 对应条目下填 `webSsh`。网页登记的设备可用其公钥文件的 `id`，在网关配置内添加：
 
 ```json
-"webSsh": {
-  "username": "your-user",
-  "privateKeyFile": "/etc/umeko-remote/home_ssh",
-  "hostKeySha256": "SHA256:HOME_ED25519_HOST_KEY_FINGERPRINT"
+"webSshByDevice": {
+  "DEVICE_ID": {
+    "username": "your-user",
+    "privateKeyFile": "/etc/umeko-remote/device_ssh",
+    "hostKeySha256": "SHA256:TARGET_ED25519_HOST_KEY_FINGERPRINT"
+  }
 }
 ```
 

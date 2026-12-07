@@ -4,6 +4,7 @@
   const base = location.pathname.replace(/\/+$/, '');
   let directory = '', parent = '', entries = [], requestId = 0, filesAbort, uploading = false, uploadCancelled = false, xhr;
   let terminal, fit, socket, observer, loading = false, available = false;
+  let device = null, selection = 0;
   function fileActions() {
     $('files-upload').disabled = uploading || loading || !directory || !available;
     $('files-mkdir').disabled = loading || !directory || !available;
@@ -48,10 +49,11 @@
     message(`${visible.length} 项${visible.length < entries.length ? `（另有 ${entries.length - visible.length} 个隐藏项）` : ''}${visible.length ? '' : ' · 当前目录为空'}`);
   }
   async function load(path = '') {
+    if (!device) return;
     const id = ++requestId; filesAbort?.abort(); filesAbort = new AbortController();
     loading = true; fileActions(); $('file-entries').replaceChildren(); message('正在读取目录…');
     try {
-      const result = await api(`files${path ? `?path=${encodeURIComponent(path)}` : ''}`, undefined, filesAbort.signal);
+      const result = await api(`files?${new URLSearchParams({ deviceId: device.id, ...(path && { path }) })}`, undefined, filesAbort.signal);
       if (id !== requestId) return;
       directory = result.path; parent = result.parent; entries = result.entries;
       $('files-path').value = directory; $('files-user').textContent = `${result.username} · SFTP 安全连接`;
@@ -61,14 +63,15 @@
       if (id === requestId && err.name !== 'AbortError') { $('files-path').value = directory; render(); message(err.message); }
     } finally { if (id === requestId) { loading = false; fileActions(); } }
   }
-  function openFiles() { overlay('files-view', true); $('files-path').focus(); load(directory); }
+  function openFiles() { if (!device || !available) return; overlay('files-view', true); $('files-path').focus(); load(directory); }
   function download(path) {
-    const link = document.createElement('a'); link.href = `${base}/api/files/download?path=${encodeURIComponent(path)}`; link.download = path.split('/').pop(); document.body.append(link); link.click(); link.remove();
+    if (!device) return;
+    const link = document.createElement('a'); link.href = `${base}/api/files/download?${new URLSearchParams({ deviceId: device.id, path })}`; link.download = path.split('/').pop(); document.body.append(link); link.click(); link.remove();
   }
-  function upload(file, target) {
+  function upload(file, directory, deviceId) {
     return new Promise((resolve, reject) => {
       const request = xhr = new XMLHttpRequest();
-      request.open('POST', `${base}/api/files/upload?directory=${encodeURIComponent(target)}&name=${encodeURIComponent(file.name)}`);
+      request.open('POST', `${base}/api/files/upload?${new URLSearchParams({ deviceId, directory, name: file.name })}`);
       request.setRequestHeader('Content-Type', 'application/octet-stream');
       request.upload.onprogress = (event) => {
         const percent = event.lengthComputable ? Math.round(event.loaded / event.total * 100) : 0;
@@ -90,21 +93,26 @@
   $('folder-cancel').addEventListener('click', () => $('folder-dialog').close());
   $('folder-form').addEventListener('submit', async (event) => {
     event.preventDefault(); const button = event.target.querySelector('.primary'); button.disabled = true;
-    try { await api('files/mkdir', { directory, name: $('folder-name').value }); $('folder-dialog').close(); await load(directory); }
-    catch (err) { message(err.message); $('folder-dialog').close(); } finally { button.disabled = false; }
+    const version = selection;
+    try {
+      await api('files/mkdir', { deviceId: device.id, directory, name: $('folder-name').value });
+      if (version === selection) { $('folder-dialog').close(); await load(directory); }
+    }
+    catch (err) { if (version === selection) { message(err.message); $('folder-dialog').close(); } } finally { button.disabled = false; }
   });
   $('files-upload').addEventListener('change', async (event) => {
-    const files = [...event.target.files]; event.target.value = ''; if (!files.length || uploading || loading || !directory || !available) return;
-    const target = directory; uploading = true; uploadCancelled = false; fileActions(); show('files-transfer');
+    const files = [...event.target.files]; event.target.value = ''; if (!files.length || uploading || loading || !directory || !available || !device) return;
+    const target = directory, deviceId = device.id, version = selection; uploading = true; uploadCancelled = false; fileActions(); show('files-transfer');
     const results = [];
     for (const file of files) {
-      if (uploadCancelled) break;
-      try { if (file.size > 2 * 1024 ** 3) throw new Error('单个文件最大支持 2 GiB'); await upload(file, target); results.push(`${file.name}：已上传`); }
+      if (uploadCancelled || version !== selection) break;
+      try { if (file.size > 2 * 1024 ** 3) throw new Error('单个文件最大支持 2 GiB'); await upload(file, target, deviceId); results.push(`${file.name}：已上传`); }
       catch (err) { results.push(`${file.name}：${err.message}`); }
     }
+    if (version !== selection) return;
     uploading = false; xhr = null; fileActions(); show('files-transfer', false);
     if (directory === target) await load(directory);
-    message(results.join('；'));
+    if (version === selection) message(results.join('；'));
   });
   $('upload-cancel').addEventListener('click', () => { uploadCancelled = true; xhr?.abort(); });
 
@@ -113,13 +121,14 @@
   }
   function send(data) { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data)); }
   async function connectTerminal() {
+    if (!device) return;
     disconnectTerminal(); overlay('terminal-view', true); $('terminal-status').textContent = '正在安全连接…';
     const term = terminal = new Terminal({ cursorBlink: true, fontSize: 15, fontFamily: '"Noto Sans Mono", "DejaVu Sans Mono", monospace', theme: { background: '#101215', foreground: '#f1f0ec', cursor: '#e7a66d' }, scrollback: 5000, disableStdin: true, allowProposedApi: false });
     fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open($('terminal')); fit.fit();
     const localFit = fit;
     observer = new ResizeObserver(() => { if (fit === localFit) { localFit.fit(); send({ type: 'resize', cols: term.cols, rows: term.rows }); } }); observer.observe($('terminal'));
     try {
-      const { ticket } = await api('terminal-ticket', {}); if (terminal !== term) return;
+      const { ticket } = await api('terminal-ticket', { deviceId: device.id }); if (terminal !== term) return;
       let failure = '';
       const ws = socket = new WebSocket(`${location.origin.replace(/^http/, 'ws')}${base}/ws/terminal`); ws.binaryType = 'arraybuffer';
       ws.onopen = () => ws.send(JSON.stringify({ ticket, cols: term.cols, rows: term.rows }));
@@ -128,9 +137,9 @@
         if (terminal !== term) return;
         if (event.data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(event.data); term.write(bytes, () => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ack', bytes: bytes.length })); });
-        } else { const result = JSON.parse(event.data); if (result.type === 'error') failure = result.message; $('terminal-status').textContent = result.type === 'ready' ? `${result.username} · 已连接本机 SSH` : result.message || '连接失败'; if (result.type === 'ready') { term.options.disableStdin = false; term.focus(); } }
+        } else { const result = JSON.parse(event.data); if (result.type === 'error') failure = result.message; $('terminal-status').textContent = result.type === 'ready' ? `${result.username} · SSH 已连接` : result.message || '连接失败'; if (result.type === 'ready') { term.options.disableStdin = false; term.focus(); } }
       };
-      ws.onclose = (event) => { if (terminal === term) { $('terminal-status').textContent = failure || (event.code === 1012 ? '本机 SSH 连接已结束；电脑上线后可重新连接' : 'SSH 已断开，可重新连接'); term.options.disableStdin = true; term.write('\r\n\x1b[90m[连接已结束]\x1b[0m\r\n'); } };
+      ws.onclose = (event) => { if (terminal === term) { $('terminal-status').textContent = failure || (event.code === 1012 ? '设备 SSH 已断开，重新上线后可连接' : 'SSH 已断开，可重新连接'); term.options.disableStdin = true; term.write('\r\n\x1b[90m[连接已结束]\x1b[0m\r\n'); } };
       ws.onerror = () => ws.close();
     } catch (err) { if (terminal === term) $('terminal-status').textContent = err.message; }
   }
@@ -141,7 +150,18 @@
   $('terminal-paste').addEventListener('click', async () => { try { terminal?.paste(await navigator.clipboard.readText()); terminal?.focus(); } catch { $('terminal-status').textContent = '请使用 Ctrl Shift V 粘贴'; } });
   window.UmekoWorkspace = {
     setAvailable(yes) { available = !!yes; fileActions(); for (const id of ['open-files', 'desktop-files', 'connect-terminal']) $(id).disabled = !yes; },
-    reset() { uploadCancelled = true; xhr?.abort(); filesAbort?.abort(); ++requestId; disconnectTerminal(); overlay('files-view', false); overlay('terminal-view', false); $('folder-dialog').close(); entries = []; directory = ''; $('file-entries').replaceChildren(); },
+    setTarget(next) {
+      if (device?.id === next?.id) return;
+      device = next; ++selection; ++requestId;
+      uploadCancelled = true; xhr?.abort(); xhr = null; filesAbort?.abort(); uploading = false; loading = false;
+      disconnectTerminal(); overlay('files-view', false); overlay('terminal-view', false); $('folder-dialog').close();
+      entries = []; directory = ''; parent = '';
+      $('files-path').value = ''; $('files-user').textContent = '';
+      $('file-entries').replaceChildren(); message(''); show('files-transfer', false);
+      $('files-title').textContent = next ? `${next.name} · 文件` : '文件管理';
+      $('terminal-title').textContent = next ? `${next.name} · 网页终端` : '网页终端';
+      fileActions();
+    },
   };
   window.addEventListener('pagehide', () => { xhr?.abort(); filesAbort?.abort(); disconnectTerminal(); });
 })();

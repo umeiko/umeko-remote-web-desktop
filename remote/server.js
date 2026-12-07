@@ -10,6 +10,7 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 import { pipeline } from 'node:stream';
 import { digest, randomToken, verifySignature } from './auth.js';
+import { loadDevices } from './devices.js';
 import { registerRemoteTools } from './tools.js';
 import { desktopOutput, GuacParser, instruction, openDesktop } from './guacamole.js';
 
@@ -73,17 +74,40 @@ export async function createRemoteServer(config) {
   await app.register(websocket, { options: { maxPayload: 1024 * 1024, perMessageDeflate: false } });
   const challenges = new Map(), sessions = new Map(), tickets = new Map(), channels = new Map(), limits = new Map();
   let webTools;
-  let device = null, lastSeen = null, persistPromise = Promise.resolve();
+  const registry = await loadDevices(config);
+  const devices = registry.entries;
+  const connected = new Map(), lastSeen = new Map();
+  let persistPromise = Promise.resolve();
   if (config.stateFile) {
-    try { lastSeen = JSON.parse(await readFile(config.stateFile, 'utf8')).lastSeen || null; } catch { /* First start. */ }
+    try {
+      const saved = JSON.parse(await readFile(config.stateFile, 'utf8'));
+      for (const id of devices.keys()) {
+        const seen = saved.devices?.[id] || (id === config.device?.id || lan ? saved.lastSeen : null);
+        if (typeof seen === 'string' && Number.isFinite(Date.parse(seen))) lastSeen.set(id, seen);
+      }
+    } catch { /* First start or unavailable status history. */ }
+  }
+  function selectDevice(id) {
+    if (id === undefined && devices.size === 1) return devices.keys().next().value;
+    if (id === undefined) throw fail('请选择要连接的设备', 409);
+    if (typeof id !== 'string' || !devices.has(id)) throw fail('设备不存在或已取消授权', 404);
+    return id;
+  }
+  function requireOnline(id) {
+    if (!lan && connected.get(id)?.socket.readyState !== 1) throw fail('此设备的连接器离线', 409);
+  }
+  const webSsh = new Map([...devices.values()].filter((device) => device.webSsh).map((device) => [device.id, device.webSsh]));
+  for (const [id, setting] of Object.entries(config.webSshByDevice || {})) {
+    if (!/^[0-9a-f]{24}$/.test(id) || lan) throw new Error('无效的网页 SSH 设备 ID');
+    webSsh.set(id, setting);
   }
   const sessionMs = config.sessionMs || 8 * 3600000;
-  const markSeen = () => { lastSeen = new Date().toISOString(); };
+  const markSeen = (id) => lastSeen.set(id, new Date().toISOString());
   function persist() {
     if (!config.stateFile) return;
     persistPromise = persistPromise.then(async () => {
       await mkdir(dirname(config.stateFile), { recursive: true, mode: 0o700 });
-      await writeFile(`${config.stateFile}.tmp`, JSON.stringify({ lastSeen }), { mode: 0o600 });
+      await writeFile(`${config.stateFile}.tmp`, JSON.stringify({ devices: Object.fromEntries(lastSeen) }), { mode: 0o600 });
       await rename(`${config.stateFile}.tmp`, config.stateFile);
     }).catch(() => app.log.warn('Unable to persist last-seen timestamp'));
   }
@@ -146,21 +170,24 @@ export async function createRemoteServer(config) {
     socket.on('error', () => {});
   }
   function disconnectDevice(state) {
-    if (device !== state) return;
-    device = null;
-    webTools?.disconnect();
+    if (connected.get(state.id) !== state) return;
+    connected.delete(state.id);
+    webTools?.disconnect(state.id);
     for (const [id, channel] of channels) {
       if (channel.device !== state) continue;
       clearTimeout(channel.timeout); channel.reject?.(fail('本机连接已断开', 503)); channel.stream?.destroy(); channel.socket?.terminate(); channels.delete(id);
     }
     persist();
-    app.log.info('Remote device disconnected');
+    app.log.info({ deviceId: state.id }, 'Remote device disconnected');
   }
-  async function openChannel(service) {
+  async function openChannel(service, deviceId) {
+    selectDevice(deviceId);
     if (lan) return connectLoopback(loopbackPorts[service]);
-    const state = device;
-    if (!state || state.socket.readyState !== 1) throw fail('本机连接器离线', 503);
-    if (channels.size >= 12) throw fail('并发连接过多', 429);
+    requireOnline(deviceId);
+    const state = connected.get(deviceId);
+    if (channels.size >= 96 || [...channels.values()].filter((channel) => channel.device === state).length >= 12) {
+      throw fail('并发连接过多', 429);
+    }
     const id = randomToken(), token = randomToken();
     return new Promise((accept, reject) => {
       const timeout = setTimeout(() => { channels.delete(id); reject(fail('本机连接超时', 504)); }, 12000);
@@ -210,11 +237,11 @@ export async function createRemoteServer(config) {
     app.get(url, async (request, reply) => reply.type(type).send(data));
   }
   app.post(`${base}/api/challenge`, async (request) => {
-    rateLimit(request, 'challenge', 20);
-    if (challenges.size >= 2000) throw fail('请稍后再试', 429);
     const { role, keyId } = request.body || {};
     if (!['admin', 'device'].includes(role) || (lan && role === 'device') ||
       typeof keyId !== 'string' || keyId.length > 100) throw fail('无效的密钥');
+    rateLimit(request, role === 'device' ? 'device-challenge' : 'challenge', role === 'device' ? 180 : 20);
+    if (challenges.size >= 2000) throw fail('请稍后再试', 429);
     const id = randomToken();
     const site = requestOrigin(request);
     const challenge = `Umeko Remote v1\n${site}${base}\n${role}\n${randomToken()}`;
@@ -222,16 +249,16 @@ export async function createRemoteServer(config) {
     return { id, challenge };
   });
   app.post(`${base}/api/verify`, async (request, reply) => {
-    rateLimit(request, 'verify', 20);
     const { id, signature } = request.body || {};
     const challenge = challenges.get(id);
+    rateLimit(request, challenge?.role === 'device' ? 'device-verify' : 'verify', challenge?.role === 'device' ? 180 : 20);
     challenges.delete(id);
     if (!challenge || challenge.expires <= Date.now() || challenge.ip !== request.ip ||
       challenge.site !== requestOrigin(request)) throw fail('验证已过期，请重新选择密钥', 401);
     const key = challenge.role === 'admin' ? config.adminKeys.find((key) => key.id === challenge.keyId)
-      : config.device?.id === challenge.keyId ? config.device : null;
+      : devices.get(challenge.keyId);
     if (!key || typeof signature !== 'string' || !verifySignature(key.publicKey, challenge.challenge, signature)) throw fail('密钥验证失败', 401);
-    if (challenge.role === 'device') return { ticket: issueTicket({ role: 'device' }) };
+    if (challenge.role === 'device') return { ticket: issueTicket({ role: 'device', deviceId: key.id }) };
     if (sessions.size >= 64) throw fail('登录会话过多', 429);
     const token = randomToken(), expires = Date.now() + sessionMs;
     sessions.set(digest(token), { keyId: key.id, expires, sockets: new Set() });
@@ -247,11 +274,34 @@ export async function createRemoteServer(config) {
       const [ssh, rdp] = await Promise.all([probe(loopbackPorts.ssh), probe(loopbackPorts.rdp)]);
       localStatus = { ssh, rdp, hostname: os.hostname(), platform: `${os.platform()} ${os.release()}`, uptime: Math.round(os.uptime()) };
     }
-    return {
-      authenticated: true, expires: session.expires, webTools: webTools.enabled, local: !!lan,
-      device: { name: (lan || config.device).name || '我的电脑', online: !!(lan || device), lastSeen,
-        connectedAt: device?.connectedAt || null, status: localStatus || device?.status || null },
-    };
+    const list = [...devices.values()].map((device) => {
+      const state = connected.get(device.id);
+      return { id: device.id, name: device.name, online: !!(lan || state?.socket.readyState === 1),
+        lastSeen: lastSeen.get(device.id) || null, connectedAt: state?.connectedAt || null,
+        status: localStatus || state?.status || null, webTools: webTools.enabled(device.id),
+        desktopUser: device.desktopUser || '', managed: device.managed === true };
+    });
+    return { authenticated: true, expires: session.expires, local: !!lan, canEnroll: registry.canEnroll,
+      devices: list, device: list[0] || null, webTools: list[0]?.webTools || false };
+  });
+  app.post(`${base}/api/devices/register`, async (request, reply) => {
+    getSession(request);
+    rateLimit(request, 'device-management', 30);
+    const { id, name } = await registry.add(request.body);
+    return reply.code(201).send({ id, name });
+  });
+  app.post(`${base}/api/devices/remove`, async (request) => {
+    getSession(request);
+    rateLimit(request, 'device-management', 30);
+    const deviceId = selectDevice(request.body?.deviceId);
+    await registry.remove(deviceId, (id) => {
+      for (const [key, ticket] of tickets) if (ticket.deviceId === id) tickets.delete(key);
+      const state = connected.get(id);
+      if (state) { disconnectDevice(state); state.socket.close(1008, 'Device authorization revoked'); }
+      lastSeen.delete(id);
+      persist();
+    });
+    return { ok: true };
   });
   app.post(`${base}/api/logout`, async (request, reply) => {
     endSession(getSession(request).id);
@@ -261,31 +311,34 @@ export async function createRemoteServer(config) {
   app.post(`${base}/api/ssh-ticket`, async (request) => {
     rateLimit(request, 'ssh-ticket', 40);
     const session = getSession(request);
-    if (!lan && !device) throw fail('本机连接器离线', 409);
-    return { ticket: issueTicket({ role: 'ssh', sessionId: session.id }) };
+    const deviceId = selectDevice(request.body?.deviceId);
+    requireOnline(deviceId);
+    return { ticket: issueTicket({ role: 'ssh', sessionId: session.id, deviceId }) };
   });
   app.post(`${base}/api/desktop-ticket`, async (request) => {
     rateLimit(request, 'desktop', 10);
     const session = getSession(request);
-    if (!lan && !device) throw fail('本机连接器离线', 409);
-    const { username = config.desktopUser || '', password = '', width, height, quality = 90 } = request.body || {};
+    const deviceId = selectDevice(request.body?.deviceId);
+    requireOnline(deviceId);
+    const { username = devices.get(deviceId).desktopUser || '', password = '', width, height, quality = 90 } = request.body || {};
     if (typeof username !== 'string' || username.length > 128 || typeof password !== 'string' || password.length > 512) throw fail('登录信息格式不正确');
-    return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, username, password,
+    return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, deviceId, username, password,
       width: bounded(width, 640, 3840, 1440), height: bounded(height, 480, 2160, 900),
       quality: bounded(quality, 30, 90, 90) }) };
   });
   app.get(`${base}/ws/device`, { websocket: true }, (socket, request) => {
-    try { checkOrigin(request, false); rateLimit(request, 'device-ws', 20); } catch { return socket.close(1008); }
+    try { checkOrigin(request, false); rateLimit(request, 'device-ws', 180); } catch { return socket.close(1008); }
     firstMessage(socket, ({ ticket }) => {
-      takeTicket(ticket, 'device');
+      const { deviceId: id } = takeTicket(ticket, 'device');
+      if (lan || !devices.has(id)) throw fail('设备未获授权', 401);
       if (socket.readyState !== 1) return;
-      const previous = device;
+      const previous = connected.get(id);
       if (previous) { disconnectDevice(previous); previous.socket.close(1012, 'Replaced'); }
-      const state = { socket, alive: true, connectedAt: new Date().toISOString(), status: null };
-      device = state; markSeen(); persist();
-      socket.on('pong', () => { state.alive = true; markSeen(); });
+      const state = { id, socket, alive: true, connectedAt: new Date().toISOString(), status: null };
+      connected.set(id, state); markSeen(id); persist();
+      socket.on('pong', () => { if (connected.get(id) === state) { state.alive = true; markSeen(id); } });
       socket.on('message', (raw, binary) => {
-        if (device !== state || binary || raw.length > 4096) return socket.close(1008, 'Invalid status');
+        if (connected.get(id) !== state || binary || raw.length > 4096) return socket.close(1008, 'Invalid status');
         try {
           const value = JSON.parse(raw.toString());
           if (value.type !== 'status') return;
@@ -294,19 +347,19 @@ export async function createRemoteServer(config) {
             uptime: bounded(value.uptime, 0, 315360000, 0),
             ssh: value.ssh === true, rdp: value.rdp === true,
           };
-          markSeen();
+          markSeen(id);
         } catch { socket.close(1008, 'Invalid status'); }
       });
       socket.once('close', () => disconnectDevice(state));
       socket.send(JSON.stringify({ type: 'ready' }));
-      app.log.info('Remote device connected');
+      app.log.info({ deviceId: id }, 'Remote device connected');
     });
   });
   app.get(`${base}/ws/channel`, { websocket: true }, (socket, request) => {
-    try { checkOrigin(request, false); rateLimit(request, 'channel-ws', 60); } catch { return socket.close(1008); }
+    try { checkOrigin(request, false); rateLimit(request, 'channel-ws', 360); } catch { return socket.close(1008); }
     firstMessage(socket, ({ id, token }) => {
       const channel = channels.get(id);
-      if (!channel || channel.stream || channel.device !== device || channel.tokenHash !== digest(String(token || ''))) throw fail('Invalid channel');
+      if (!channel || channel.stream || channel.device !== connected.get(channel.device.id) || channel.tokenHash !== digest(String(token || ''))) throw fail('Invalid channel');
       clearTimeout(channel.timeout);
       channel.tokenHash = null;
       channel.socket = socket;
@@ -322,10 +375,10 @@ export async function createRemoteServer(config) {
   app.get(`${base}/ws/ssh`, { websocket: true }, (socket, request) => {
     try { checkOrigin(request, false); rateLimit(request, 'ssh-ws', 60); } catch { return socket.close(1008); }
     firstMessage(socket, async ({ ticket }) => {
-      const { sessionId } = takeTicket(ticket, 'ssh');
+      const { sessionId, deviceId } = takeTicket(ticket, 'ssh');
       track(socket, sessionId);
       if (socket.readyState !== 1) return;
-      const channel = await openChannel('ssh');
+      const channel = await openChannel('ssh', deviceId);
       if (socket.readyState !== 1) return channel.destroy();
       socket.send(JSON.stringify({ type: 'ready' }));
       const stream = createWebSocketStream(socket);
@@ -354,7 +407,7 @@ export async function createRemoteServer(config) {
       try {
         let rdpPort = loopbackPorts.rdp;
         if (!lan) {
-          channel = await openChannel('rdp');
+          channel = await openChannel('rdp', credentials.deviceId);
           if (socket.readyState !== 1) return cleanup();
           localServer = net.createServer((peer) => {
             if (localPeer) return peer.destroy();
@@ -400,7 +453,7 @@ export async function createRemoteServer(config) {
       }
     });
   });
-  webTools = await registerRemoteTools({ app, base, config, getSession, checkOrigin, rateLimit,
+  webTools = await registerRemoteTools({ app, base, webSsh, getSession, checkOrigin, rateLimit, selectDevice, requireOnline,
     openChannel, issueTicket, takeTicket, track, firstMessage });
   const heartbeat = setInterval(() => {
     const now = Date.now();
@@ -408,18 +461,20 @@ export async function createRemoteServer(config) {
     for (const [id, value] of tickets) if (value.expires <= now) tickets.delete(id);
     for (const [id, value] of limits) if (value.until <= now) limits.delete(id);
     for (const [id, value] of sessions) if (value.expires <= now) endSession(id);
-    if (device) {
-      if (!device.alive) { device.socket.terminate(); disconnectDevice(device); }
-      else { device.alive = false; device.socket.ping(); persist(); }
+    for (const state of connected.values()) {
+      if (!state.alive) { state.socket.terminate(); disconnectDevice(state); }
+      else { state.alive = false; state.socket.ping(); }
     }
+    if (connected.size) persist();
   }, config.heartbeatMs || 15000);
   heartbeat.unref();
   app.addHook('preClose', async () => {
     clearInterval(heartbeat);
     webTools.close();
     for (const id of sessions.keys()) endSession(id);
-    if (device) { const state = device; disconnectDevice(state); state.socket.terminate(); }
+    for (const state of connected.values()) { disconnectDevice(state); state.socket.terminate(); }
     for (const socket of app.websocketServer.clients) socket.terminate();
+    await registry.done();
     await persistPromise;
   });
   return app;
