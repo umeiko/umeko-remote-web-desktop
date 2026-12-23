@@ -39,7 +39,7 @@ export class GuacParser {
 
 const imageQualityArg = 'umeko-image-quality';
 
-export async function openDesktop({ guacdPort, rdpPort, username, password, width, height, quality,
+export async function openDesktop({ guacdPort, rdpPort, width, height, quality,
   onData, onSocket, onCapabilities }) {
   const socket = net.connect({ host: '127.0.0.1', port: guacdPort });
   onSocket?.(socket);
@@ -51,8 +51,8 @@ export async function openDesktop({ guacdPort, rdpPort, username, password, widt
       if (opcode === 'args') {
         imageQuality = args.includes(imageQualityArg);
         const parameters = {
-          hostname: '127.0.0.1', port: String(rdpPort), username, password,
-          security: 'tls', 'ignore-cert': 'true', 'disable-auth': password ? 'false' : 'true',
+          hostname: '127.0.0.1', port: String(rdpPort),
+          security: 'tls', 'ignore-cert': 'true', 'disable-auth': 'true',
           'enable-wallpaper': 'false', 'enable-theming': 'false', 'enable-font-smoothing': 'true',
           'resize-method': 'display-update', 'disable-audio': 'true',
           'enable-drive': 'false', 'enable-printing': 'false', 'disable-upload': 'true', 'disable-download': 'true',

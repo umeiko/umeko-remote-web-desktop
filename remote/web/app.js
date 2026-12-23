@@ -1,7 +1,7 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const base = location.pathname.replace(/\/+$/, '');
-let identity = null, expires = 0, client = null, keyboard = null, noticeTimer;
+let account = null, identity = null, expires = 0, client = null, keyboard = null, noticeTimer;
 let selected = null, deviceList = [], local = false, statusRequest = 0;
 let publicDevice = null, deviceFileRead = 0;
 let pointerCleanup = [], desktop = null, attempt = null, keySelection = 0;
@@ -21,6 +21,14 @@ async function api(path, data) {
   return value;
 }
 function signedOut() {
+  UmekoAccounts.reset();
+  account = null; identity = null; ++keySelection;
+  $('login-form').reset(); $('file-name').textContent = '选择 .umeko-key 密钥文件';
+  $('login-button').disabled = true; $('login-button').textContent = '选择密钥后安全登录';
+  $('account-name').textContent = ''; $('device-select').replaceChildren();
+  for (const id of ['device-name', 'device-host', 'last-seen', 'uptime', 'desktop-name', 'desktop-target']) $(id).textContent = '';
+  $('ssh-command').textContent = ''; $('ssh-connect-command').textContent = '';
+  $('mobile-input').value = '';
   ++statusRequest; expires = 0; selected = null; deviceList = [];
   disconnectDesktop(); UmekoWorkspace.setTarget(null);
   show('loading', false); show('workspace', false); show('login');
@@ -47,6 +55,9 @@ function renderDevices() {
   selector.disabled = !selected;
   show('device-picker', !local);
   show('remove-device', !!selected?.managed);
+  show('rename-device', !!selected?.managed);
+  show('setup-ssh', !!selected?.canSetSSH);
+  $('setup-ssh').textContent = selected?.webTools ? '管理网页 SSH 与文件授权' : '配置网页 SSH 与文件管理';
   $('device-name').textContent = selected?.name || '还没有设备';
   $('device-host').textContent = selected?.online
     ? `${local ? '局域网直连 · ' : ''}${selected.status?.hostname || '已建立安全连接'} · ${selected.status?.platform || '正在获取系统信息'}`
@@ -62,14 +73,15 @@ function renderDevices() {
   $('offline-note').textContent = local ? '此入口通过家庭局域网直连这台电脑。'
     : !selected ? '每台设备使用独立的公钥登记。'
     : !selected.online ? '离线可能是设备关机、断网或连接器未启动。'
-    : selected.webTools ? '' : '网页终端和文件管理需要在网关为此设备配置专用 SSH 凭据。';
+    : selected.webTools ? '' : '请配置专用 SSH 公钥以启用网页终端和文件管理。';
   show('offline-note', !!$('offline-note').textContent);
   $('connect-desktop').disabled = !selected?.online || !selected.status?.rdp;
   $('show-ssh').disabled = !selected;
   UmekoWorkspace.setTarget(selected);
   UmekoWorkspace.setAvailable(selected?.webTools && selected.online && selected.status?.ssh);
   if (selected) {
-    $('ssh-command').textContent = `node umeko-remote.mjs --identity ./admin.umeko-key --url ${location.origin}${base} --device ${selected.id}`;
+    const filename = account.initialKey ? 'admin.umeko-key' : `${account.username}-${account.keyId.slice(0, 8)}.umeko-key`;
+    $('ssh-command').textContent = `node umeko-remote.mjs --user ${account.username} --identity ./${filename} --url ${location.origin}${base} --device ${selected.id}`;
     const username = /^[a-zA-Z0-9_.-]+$/.test(selected.desktopUser) ? selected.desktopUser : 'your-user';
     $('ssh-connect-command').textContent = `ssh -p 2222 -o HostKeyAlias=umeko-${selected.id} ${username}@127.0.0.1`;
   } else show('ssh-panel', false);
@@ -79,6 +91,10 @@ async function refresh(preferred) {
   try {
     const value = await api('status');
     if (request !== statusRequest) return;
+    if (account && (account.username !== value.username || account.keyId !== value.keyId)) return location.reload();
+    account = value;
+    $('account-name').textContent = value.username;
+    show('manage-users', value.canManageUsers);
     expires = value.expires;
     show('loading', false); show('login', false); show('workspace');
     deviceList = value.devices;
@@ -103,6 +119,7 @@ $('device-select').addEventListener('change', (event) => {
   renderDevices();
 });
 $('add-device').addEventListener('click', () => {
+  UmekoAccounts.deployment(account.username);
   $('device-form').reset(); show('device-error', false);
   $('device-dialog').showModal();
 });
@@ -110,19 +127,18 @@ $('cancel-device').addEventListener('click', () => $('device-dialog').close());
 $('device-dialog').addEventListener('close', () => {
   ++deviceFileRead; publicDevice = null; $('device-form').querySelector('[type=submit]').disabled = true;
 });
-$('device-public-file').addEventListener('change', async (event) => {
+async function readEnrollment(file) {
   const read = ++deviceFileRead;
   const button = $('device-form').querySelector('[type=submit]');
   button.disabled = true; publicDevice = null;
   show('device-error', false);
-  const file = event.target.files[0];
   if (!file) return;
   try {
-    if (file.size > 2048) throw new Error('公钥文件过大');
+    if (file.size > 4096) throw new Error('公钥文件过大');
     const value = JSON.parse(await file.text());
     if (read !== deviceFileRead) return;
     if (value?.privateKey || typeof value?.publicKey !== 'string') throw new Error('请选择 device-public.json 公钥文件');
-    publicDevice = { id: value.id, publicKey: value.publicKey };
+    publicDevice = { id: value.id, publicKey: value.publicKey, proof: value.proof, owner: value.owner };
     $('device-label').value = typeof value.name === 'string' ? value.name : '';
     button.disabled = false;
   } catch (error) {
@@ -130,6 +146,21 @@ $('device-public-file').addEventListener('change', async (event) => {
     $('device-error').textContent = error instanceof SyntaxError ? '公钥文件格式无效' : error.message;
     show('device-error');
   }
+}
+$('device-public-file').addEventListener('change', (event) => {
+  $('device-json').value = '';
+  readEnrollment(event.target.files[0]);
+});
+$('device-json').addEventListener('input', (event) => {
+  $('device-public-file').value = '';
+  readEnrollment(event.target.value ? new Blob([event.target.value]) : null);
+});
+$('rename-device').addEventListener('click', async () => {
+  const device = selected;
+  const name = prompt('设备显示名称', device.name)?.trim();
+  if (!name || name === device.name) return;
+  try { await api('devices/rename', { deviceId: device.id, name }); await refresh(); }
+  catch (error) { notice(error.message); }
 });
 $('device-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -170,15 +201,18 @@ $('identity').addEventListener('change', async (event) => {
     bytes.fill(0);
     if (selection !== keySelection) return;
     identity = { keyId: value.keyId, key };
+    if (!$('username').value) $('username').value = typeof value.username === 'string' ? value.username : 'admin';
     $('file-name').textContent = file.name;
     $('login-button').textContent = '安全登录 ↗'; $('login-button').disabled = false;
   } catch (error) { if (selection === keySelection) notice(error.message || '无法读取密钥，请使用新版浏览器'); }
 });
-$('login-button').addEventListener('click', async () => {
+$('login-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
   if (!identity) return;
   $('login-button').disabled = true; $('login-button').textContent = '正在验证签名…';
   try {
-    const { id, challenge } = await api('challenge', { role: 'admin', keyId: identity.keyId });
+    const username = $('username').value.trim().toLowerCase();
+    const { id, challenge } = await api('challenge', { role: 'user', username, keyId: identity.keyId });
     const bytes = new Uint8Array(await crypto.subtle.sign('Ed25519', identity.key, new TextEncoder().encode(challenge)));
     const signature = btoa(String.fromCharCode(...bytes));
     await api('verify', { id, signature });
@@ -195,12 +229,10 @@ function showDesktopLogin() {
   const target = desktop?.device || selected;
   if (!target) return;
   $('desktop-target').textContent = `连接 ${target.name}`;
-  $('desktop-user').value = desktop?.username || target.desktopUser || '';
   $('desktop-login').showModal();
 }
 $('connect-desktop').addEventListener('click', showDesktopLogin);
-$('cancel-desktop').addEventListener('click', () => { $('desktop-password').value = ''; $('desktop-login').close(); });
-$('desktop-login').addEventListener('close', () => { $('desktop-password').value = ''; });
+$('cancel-desktop').addEventListener('click', () => $('desktop-login').close());
 
 const retryDelays = [1000, 2400, 5000, 9500, 15000];
 const desktopUrl = `${location.origin.replace(/^http/, 'ws')}${base}/ws/desktop`;
@@ -228,7 +260,6 @@ function closeDesktopMenus() {
 
 function releaseConnection() {
   if (attempt) {
-    attempt.password = '';
     attempt.clipboard?.close();
   }
   $('clipboard-text').value = '';
@@ -248,7 +279,6 @@ function releaseConnection() {
 function disconnectDesktop() {
   if (desktop) {
     clearTimeout(desktop.timer);
-    desktop.password = '';
     desktop = null;
   }
   releaseConnection();
@@ -313,7 +343,6 @@ function endAttempt(current, message, retryable = true) {
     desktopState(`${message} · ${Math.ceil(delay / 1000)} 秒后重连（${context.retries}/${retryDelays.length}）`);
     context.timer = setTimeout(() => openDesktop(context), delay);
   } else {
-    context.password = '';
     desktopState(message);
     show('desktop-retry');
   }
@@ -327,15 +356,14 @@ async function openDesktop(context) {
     return;
   }
   context.waiting = false;
-  const current = { context, connectedAt: 0, password: context.password, size: context.size,
+  const current = { context, connectedAt: 0, size: context.size,
     quality: UmekoRemoteDesktop.imageQuality(context.mode, context.tier) };
   attempt = current;
   desktopState(context.retries ? '正在重新连接本机桌面…' : '正在连接…');
   try {
     const { ticket } = await api('desktop-ticket', {
-      ...current.size, deviceId: context.device.id, quality: current.quality, username: context.username, password: context.password,
+      ...current.size, deviceId: context.device.id, quality: current.quality,
     });
-    if (!context.auto) context.password = '';
     if (attempt !== current) return;
     const tunnel = UmekoRemoteDesktop.createTunnel({
       url: desktopUrl, ticket,
@@ -370,7 +398,6 @@ async function openDesktop(context) {
     desktopClient.onstatechange = (state) => {
       if (state === Guacamole.Client.State.CONNECTED) {
         current.connectedAt = performance.now();
-        current.password = '';
         desktopState('已连接');
         applyDesktopSize(current);
         applyImageQuality(current);
@@ -382,12 +409,11 @@ async function openDesktop(context) {
       }
     };
     desktopClient.onrequired = (parameters) => {
-      const password = context.password || current.password;
-      desktopState(password ? '正在验证本机账号…' : '正在打开系统登录界面…');
+      desktopState('正在打开系统登录界面…');
       for (const name of parameters) {
         if (!['username', 'password', 'domain'].includes(name)) { notice('桌面网关请求了不支持的连接参数'); continue; }
         const writer = new Guacamole.StringWriter(desktopClient.createArgumentValueStream('text/plain', name));
-        writer.sendText(name === 'password' ? password : name === 'username' && password ? context.username : '');
+        writer.sendText('');
         writer.sendEnd();
       }
     };
@@ -418,10 +444,9 @@ $('desktop-form').addEventListener('submit', (event) => {
   const device = desktop?.device || selected;
   if (!device) return;
   const context = {
-    device, username: $('desktop-user').value, password: $('desktop-password').value,
+    device,
     auto: $('desktop-auto').checked, mode: $('desktop-quality').value, tier: 0, retries: 0,
   };
-  $('desktop-password').value = '';
   $('desktop-login').close();
   disconnectDesktop(); show('desktop-view');
   desktop = context;
@@ -526,6 +551,8 @@ $('clipboard-copy-local').addEventListener('click', async () => {
     notice('请用系统的复制快捷键复制已选中的文字');
   }
 });
-window.addEventListener('pagehide', () => { identity = null; disconnectDesktop(); });
+UmekoAccounts.init({ api, refresh, signedOut, current: () => account, selected: () => selected });
+window.addEventListener('pagehide', signedOut);
+window.addEventListener('pageshow', (event) => { if (event.persisted) refresh(); });
 refresh();
 setInterval(() => { if (expires && Date.now() >= expires) { signedOut(); notice('登录已到期，请重新使用密钥登录'); } else if (expires) refresh(); }, 10000);

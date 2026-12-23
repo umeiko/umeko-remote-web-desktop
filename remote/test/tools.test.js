@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, createHash } from 'node:crypto';
+import { generateKeyPairSync, createHash, sign } from 'node:crypto';
 import { mkdtemp, writeFile, readFile, readdir, mkdir, stat, lstat, realpath, rename, unlink, open, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import os from 'node:os';
@@ -12,7 +12,7 @@ import ssh2 from 'ssh2';
 import WebSocket from 'ws';
 import { createRemoteServer } from '../server.js';
 import { startAgent } from '../agent.js';
-import { keyId, loadIdentity, loginWithKey } from '../auth.js';
+import { enrollmentMessage, keyId, loadIdentity, loginWithKey } from '../auth.js';
 import { remotePath, uploadName } from '../tools.js';
 
 const pair = () => generateKeyPairSync('ed25519');
@@ -79,7 +79,7 @@ async function fixture(t, wrongPin = false, multiple = false) {
   const origin = `http://127.0.0.1:${port}`;
   const webSsh = { username: 'test', privateKeyFile: sshPath, hostKeySha256: wrongPin ? 'SHA256:' + 'A'.repeat(43) : pin };
   const devices = second ? [{ ...second, webSsh: { ...webSsh, username: 'other' } }] : [];
-  const app = await createRemoteServer({ origin, adminKeys: [admin], device, devices, logger: false, webSsh });
+  const app = await createRemoteServer({ origin, stateFile: join(directory, "state.json"), adminKeys: [admin], device, devices, logger: false, webSsh });
   await app.listen({ port, host: '127.0.0.1' });
   const base = `${origin}/remote`;
   const login = async (id) => { const { sign } = await import('node:crypto'); const post = (path, data) => fetch(`${base}/api/${path}`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(data) });
@@ -88,7 +88,7 @@ async function fixture(t, wrongPin = false, multiple = false) {
   let stop = await startAgent(agentConfig, () => {});
   const stopSecond = second && await startAgent({ ...agentConfig, identity: second.path }, () => {});
   t.after(async () => { stop(); if (stopSecond) stopSecond(); app.server.closeAllConnections(); await app.close(); for (const peer of peers) peer.end(); ssh.close(); await rm(directory, { recursive: true, force: true }); });
-  return { app, base, origin, home, otherHome, directory, admin, device, second, login, peers,
+  return { app, base, origin, pin, agentConfig, home, otherHome, directory, admin, device, second, login, peers,
     stopAgent() { stop(); }, async restartAgent() { stop = await startAgent(agentConfig, () => {}); }, resized: () => resized };
 }
 
@@ -229,4 +229,29 @@ test('a remotely closed SSH transport is discarded before reconnecting with the 
   const second = await terminal(f, cookie); t.after(() => second.socket.terminate());
   second.socket.send(JSON.stringify({ type: 'input', data: 'NEW_SSH_CONNECTION\n' }));
   await until(() => second.output().includes('NEW_SSH_CONNECTION'));
+});
+
+test('a member can provision pinned SSH and use SFTP without static gateway credentials', async (t) => {
+  const f = await fixture(t);
+  const admin = await f.login(f.admin);
+  const device = await identity(f.directory, 'linux');
+  const user = await identity(f.directory, 'operator');
+  const post = (path, data, cookie) => fetch(f.base + '/api/' + path, {
+    method: 'POST', body: JSON.stringify(data), headers: { cookie, origin: f.origin, 'content-type': 'application/json' },
+  });
+  await post('users/create', { username: 'operator', label: 'PC', publicKey: user.publicKey }, admin);
+  const { cookie } = await loginWithKey(f.base, { ...user.identity, username: 'operator' });
+  const proof = sign(null, enrollmentMessage(f.base, 'operator', device.id), device.identity.privateKey).toString('base64');
+  assert.equal((await post('devices/register', { name: 'private', owner: 'operator', publicKey: device.publicKey, proof }, cookie)).status, 201);
+  const stop = await startAgent({ ...f.agentConfig, identity: device.path }, () => {});
+  t.after(stop);
+  const setting = { deviceId: device.id, username: 'test', hostKeySha256: f.pin };
+  assert.equal((await post('devices/ssh', setting, admin)).status, 404);
+  assert.equal((await post('devices/ssh', setting, cookie)).status, 200);
+  await until(async () => (await (await fetch(f.base + '/api/status', { headers: { cookie } })).json()).device.online);
+  const response = await fetch(f.base + '/api/files', { headers: { cookie } });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).path, f.home);
+  assert.equal((await post('devices/remove', { deviceId: device.id }, cookie)).status, 200);
+  assert.deepEqual(await readdir(join(f.directory, 'state.json.ssh')), []);
 });

@@ -77,3 +77,57 @@ body.tools-open{overflow:hidden}.tool-view{position:fixed;inset:0;z-index:2000;b
 .device-card h2, #desktop-target, #terminal-title, #files-title { overflow-wrap:anywhere }
 #desktop-name { max-width:22ch; overflow:hidden; text-overflow:ellipsis }
 #device-error { color:#ffd0cb }
+
+/* Account management and self-service enrollment */
+.login-layout { padding-block:clamp(48px, 10vh, 128px) }
+.login-card .field { margin:24px 0 0 }
+.login-card .file-zone { margin-top:16px }
+.login-card .hint { font-size:12px }
+#account-name,.downloads a:last-child,#key-download,.current-key { color:var(--accent) }
+#setup-ssh { width:100%; margin-top:12px; font-size:12px; min-height:36px }
+.wide-dialog { max-width:880px; max-height:90dvh; padding:0; overflow:auto }
+.wide-dialog>.dialog-heading { position:sticky; top:0; z-index:1; background:#1c2025; padding:20px 26px; border-bottom:1px solid var(--line) }
+.wide-dialog h3 { margin:0; font-size:18px; font-weight:500; overflow-wrap:anywhere }
+.wide-dialog .hint,#ssh-dialog .hint { font-size:12px }
+.account-layout,.deploy-grid { display:grid; grid-template-columns:230px minmax(0,1fr); align-items:start }
+.account-layout aside { padding:22px 16px; background:#16191d; align-self:stretch; min-width:0 }
+.account-layout[inert] { opacity:.65 }
+.account-content,.deploy-grid>div,.deploy-grid form { padding:26px; min-width:0 }
+#user-search,#new-user { width:100%; margin-bottom:12px }
+#user-search { background:#101317; border:1px solid #383d43; border-radius:6px; padding:10px; font-size:13px; color:inherit }
+#user-list { max-height:48vh; overflow:auto; display:grid; gap:4px }
+.user-row,.key-row,.key-delivery,#user-actions { display:flex; gap:12px; align-items:center; justify-content:space-between }
+.user-row { border-radius:6px; padding:12px; color:var(--muted); background:none; text-align:left; font-size:14px }
+.user-row span,.key-row>div,.key-delivery span { overflow-wrap:anywhere; min-width:0 }
+.user-row:hover,.user-row[aria-pressed=true] { background:#2c2e31; color:var(--text) }
+.user-row[aria-pressed=true] { box-shadow:inset 3px 0 0 var(--accent) }
+.user-row small,.key-row button,#key-download { flex:none }
+#user-keys { max-height:30vh; overflow:auto }
+.key-row { border-block-start:1px solid #34383f; padding:13px 0; font-size:13px }
+.key-row code,.key-row small { display:block; color:#a8adb3; margin-top:4px; font-size:11px }
+.key-row .current-key { margin-left:10px; display:inline; color:var(--green) }
+.key-delivery { color:var(--green); background:#162722; padding:14px; font-size:13px; border-radius:6px }
+#user-actions { margin-top:18px }
+#user-actions .text-button,.warning,.text-button.destructive { color:#f5aca5 }
+.warning { font-size:13px }
+.warning:empty { display:none }
+.deploy-grid { grid-template-columns:1fr 1fr }
+.deploy-grid>div { background:#171a1e }
+.deploy-grid .eyebrow { margin:0 0 12px; color:var(--accent) }
+.deploy-grid textarea,#ssh-dialog textarea { font:12px/1.7 monospace; margin:14px 0; resize:vertical }
+#ssh-dialog code { overflow-wrap:anywhere; font-size:12px; color:var(--accent) }
+#copy-deploy { width:100% }
+.downloads { display:flex; align-items:center; flex-wrap:wrap; gap:10px; font-size:12px }
+.downloads .secondary { padding:9px 12px; min-height:34px }
+@media(max-width:720px) {
+  .login-layout { padding-block:32px }
+  .account-layout,.deploy-grid { grid-template-columns:minmax(0,1fr) }
+  .wide-dialog>.dialog-heading,.account-content,.account-layout aside,.deploy-grid>div,.deploy-grid form { padding:16px }
+  .wide-dialog h3 { font-size:16px }
+  #user-list { max-height:130px }
+  .field input,#user-search { font-size:16px }
+  .page-heading { align-items:center }
+  .page-heading h1 { font-size:24px }
+  .heading-actions { flex:none }
+  .device-admin { flex-wrap:wrap }
+}

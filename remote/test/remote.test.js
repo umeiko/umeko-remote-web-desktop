@@ -98,7 +98,7 @@ test('registered connectors coexist, isolate tunnels and revoke only the selecte
   assert.equal((await f.post('devices/register', { ...enrollment, privateKey: 'not-a-public-key' }, cookie)).status, 400);
   const results = await Promise.all([f.post('devices/register', enrollment, cookie), f.post('devices/register', enrollment, cookie)]);
   assert.deepEqual(results.map((response) => response.status).sort(), [201, 409]);
-  const saved = await loadDevices({ adminKeys: [f.admin], device: f.device, stateFile: f.stateFile });
+  const saved = await loadDevices({ origin: f.origin, adminKeys: [f.admin], device: f.device, stateFile: f.stateFile });
   assert.equal(saved.entries.get(other.id).name, enrollment.name);
 
   async function connectDevice(device, text) {
@@ -132,7 +132,7 @@ test('registered connectors coexist, isolate tunnels and revoke only the selecte
   assert.equal((await once(home, 'data'))[0].toString(), 'home:again');
   home.end();
   await assert.rejects(loginWithKey(f.base, other.identity, 'device'), /401/);
-  const reloaded = await loadDevices({ adminKeys: [f.admin], device: f.device, stateFile: f.stateFile });
+  const reloaded = await loadDevices({ origin: f.origin, adminKeys: [f.admin], device: f.device, stateFile: f.stateFile });
   assert.equal(reloaded.entries.has(other.id), false);
   assert.equal((await f.post('devices/register', enrollment, cookie)).status, 201);
   const ws = new WebSocket(`${f.base.replace('http', 'ws')}/ws/device`);
@@ -149,8 +149,14 @@ test('connector executable initializes a key and connects in headless mode', { s
   const configPath = `${directory}/agent.json`;
   const config = JSON.parse(await readFile(configPath, 'utf8'));
   const identity = JSON.parse(await readFile(`${directory}/device-public.json`, 'utf8'));
-  assert.deepEqual(Object.keys(identity).sort(), ['id', 'name', 'publicKey']);
+  assert.deepEqual(Object.keys(identity).sort(), ['id', 'name', 'owner', 'proof', 'publicKey']);
   const { cookie } = await loginWithKey(f.base, f.admin.identity);
+  assert.equal(identity.owner, 'admin');
+  assert.equal((await f.post('devices/register', identity, cookie)).status, 400);
+  const { enrollmentMessage, verifySignature } = await import('../auth.js');
+  assert.ok(verifySignature(identity.publicKey, enrollmentMessage('https://gateway.example/remote', 'admin', identity.id), identity.proof));
+  const deviceKey = await loadIdentity(`${directory}/device.umeko-key`);
+  identity.proof = sign(null, enrollmentMessage(f.base, 'admin', identity.id), deviceKey.privateKey).toString('base64');
   assert.equal((await f.post('devices/register', identity, cookie)).status, 201);
   await writeFile(configPath, JSON.stringify({ ...config, url: f.base, allowLocal: true }));
   const agent = spawn(bin, ['run', configPath], { stdio: ['ignore', 'ignore', 'inherit'] });
@@ -192,7 +198,7 @@ test('desktop performs guacd handshake, relays the RDP port and handles internal
       if (opcode === 'select') socket.write(instruction('args', 'VERSION_1_5_0', 'hostname', 'port', 'username', 'password', 'umeko-image-quality'));
       if (opcode === 'connect') {
         assert.equal(args[0], 'VERSION_1_5_0'); assert.equal(args[1], '127.0.0.1');
-        assert.equal(args[5], '52');
+        assert.equal(args[3], ''); assert.equal(args[4], ''); assert.equal(args[5], '52');
         portFromHandshake = Number(args[2]);
         const peer = net.connect({ host: '127.0.0.1', port: portFromHandshake });
         peers.add(peer); peer.on('close', () => peers.delete(peer));
@@ -213,7 +219,7 @@ test('desktop performs guacd handshake, relays the RDP port and handles internal
   t.after(stop);
   await until(async () => (await (await f.status(cookie)).json()).devices.find((device) => device.id === target.id)?.online);
   assert.equal((await f.post('desktop-ticket', { deviceId: f.device.id }, cookie)).status, 409);
-  const { ticket } = await (await f.post('desktop-ticket', { deviceId: target.id, username: 'umeko', password: '', width: 1024, height: 768, quality: 52 }, cookie)).json();
+  const { ticket } = await (await f.post('desktop-ticket', { deviceId: target.id, width: 1024, height: 768, quality: 52 }, cookie)).json();
   const socket = new WebSocket(`${f.base.replace('http', 'ws')}/ws/desktop`, { headers: { cookie, origin: f.origin } });
   t.after(() => socket.terminate());
   let output = '';
@@ -282,4 +288,129 @@ test('Guacamole parser handles UTF-8 code points and fragmented instructions', (
   const input = instruction('name', '电脑😀') + instruction('key', 97, 1);
   for (const character of input) parser.receive(character);
   assert.deepEqual(actual, [['name', '电脑😀'], ['key', '97', '1']]);
+});
+
+const userKey = (username, item, label = 'office') => ({ username, id: item.id, publicKey: item.publicKey, label });
+const userLogin = (f, username, item) => loginWithKey(f.base, { ...item.identity, username });
+async function signedDevice(f, owner, item) {
+  const { enrollmentMessage } = await import('../auth.js');
+  const proof = sign(null, enrollmentMessage(f.base, owner, item.id), item.identity.privateKey).toString('base64');
+  return { id: item.id, publicKey: item.publicKey, owner, proof, name: 'Linux' };
+}
+
+test('admin issues multiple login keys, revokes only one active session and persists the revocation', async (t) => {
+  const f = await fixture(t);
+  const { cookie } = await loginWithKey(f.base, f.admin.identity);
+  const first = await key(f.directory, 'office'), second = await key(f.directory, 'travel');
+  const list = (cookie) => fetch(f.base + '/api/users', { headers: { cookie } });
+  assert.equal((await f.post('challenge', { role: 'user', keyId: first.id })).status, 400);
+  assert.equal((await f.post('challenge', { role: 'user', username: 'alice', keyId: first.id, password: 'test' })).status, 400);
+  assert.equal((await f.post('users/create', userKey('alice', first))).status, 401);
+  assert.equal((await f.post('users/create', userKey('alice', f.device), cookie)).status, 409);
+  assert.equal((await f.post('users/create', userKey('ALICE', first), cookie)).status, 200);
+  await assert.rejects(userLogin(f, 'admin', first), /401/);
+  await assert.rejects(userLogin(f, 'alice', f.admin), /401/);
+  await assert.rejects(loginWithKey(f.base, first.identity, 'device'), /401/);
+  const a = await userLogin(f, 'alice', first);
+  assert.equal((await list(a.cookie)).status, 403);
+  for (const op of ['create', 'issue', 'enabled', 'revoke', 'delete']) {
+    assert.equal((await f.post('users/' + op, userKey('bob', second), a.cookie)).status, 403);
+  }
+  assert.equal((await f.post('users/create', userKey('bob', first), cookie)).status, 409);
+  assert.equal((await f.post('users/issue', userKey('alice', second, 'travel'), cookie)).status, 200);
+  const b = await userLogin(f, 'alice', second);
+  const result = await (await list(cookie)).json();
+  assert.deepEqual(result.users[1].keys.map((k) => k.label), ['office', 'travel']);
+  assert.doesNotMatch(JSON.stringify(result), /privateKey|publicKey/);
+  assert.equal((await f.post('users/revoke', { username: 'admin', keyId: f.admin.id }, cookie)).status, 409);
+  assert.equal((await f.post('users/revoke', { username: 'alice', keyId: first.id }, cookie)).status, 200);
+  assert.equal((await f.status(a.cookie)).status, 401);
+  assert.equal((await f.status(b.cookie)).status, 200);
+  await assert.rejects(userLogin(f, 'alice', first), /401/);
+  assert.equal((await f.post('users/issue', userKey('alice', first), cookie)).status, 409);
+  const restored = await loadDevices({ origin: f.origin, stateFile: f.stateFile, adminKeys: [f.admin], device: f.device });
+  assert.ok(!restored.loginKey('alice', first.id));
+  assert.equal(restored.loginKey('alice', second.id).id, second.id);
+  assert.equal((await f.post('users/enabled', { username: 'alice', enabled: false }, cookie)).status, 200);
+  assert.equal((await f.status(b.cookie)).status, 401);
+  await assert.rejects(userLogin(f, 'alice', second), /401/);
+  assert.equal((await f.post('users/delete', { username: 'alice' }, cookie)).status, 200);
+  assert.equal((await list(cookie)).status, 200);
+});
+
+test('device ownership covers desktop, native and web SSH, SFTP, enrollment, revocation and offline state', async (t) => {
+  const f = await fixture(t);
+  const admin = (await loginWithKey(f.base, f.admin.identity)).cookie;
+  const users = {};
+  for (const name of ['alice', 'bob']) {
+    const id = await key(f.directory, name);
+    await f.post('users/create', userKey(name, id), admin);
+    users[name] = (await userLogin(f, name, id)).cookie;
+  }
+  const { alice, bob } = users;
+  const target = await key(f.directory, 'agent');
+  const register = await signedDevice(f, 'alice', target);
+  const deviceId = target.id;
+  assert.equal((await f.post('devices/register', { ...register, owner: 'bob' }, bob)).status, 400);
+  assert.equal((await f.post('devices/register', { ...register, proof: undefined }, alice)).status, 400);
+  assert.equal((await f.post('devices/register', register, alice)).status, 201);
+  assert.equal((await f.post('devices/rename', { deviceId, name: '专属' }, alice)).status, 200);
+  const devices = async (cookie) => (await (await f.status(cookie)).json()).devices;
+  assert.equal((await devices(alice))[0].name, '专属');
+  assert.deepEqual(await devices(bob), []);
+  assert.deepEqual((await devices(admin)).map((d) => d.id), [f.device.id]);
+  const endpoint = net.createServer((peer) => peer.pipe(peer));
+  const port = await listen(endpoint);
+  const stop = await startAgent({ url: f.base, identity: target.path, allowLocal: true, sshPort: port, rdpPort: port }, () => {});
+  t.after(() => { stop(); endpoint.close(); });
+  await until(async () => (await devices(alice))[0].online);
+  const ssh = { deviceId, username: 'test', hostKeySha256: 'SHA256:' + 'A'.repeat(43) };
+  const setup = await (await f.post('devices/ssh', ssh, alice)).json();
+  assert.match(setup.authorizedKey, /^from="127.0.0.1",restrict,pty ssh-ed25519 /);
+  assert.ok(!JSON.stringify(setup).includes('PRIVATE'));
+  for (const foreign of [bob, admin]) {
+    for (const op of ['desktop-ticket', 'ssh-ticket', 'terminal-ticket', 'devices/remove', 'devices/ssh', 'devices/rename', 'files/mkdir']) {
+      assert.equal((await f.post(op, ssh, foreign)).status, 404, op);
+    }
+    for (const op of ['devices/ssh', 'files', 'files/download']) {
+      assert.equal((await fetch(f.base + '/api/' + op + '?deviceId=' + deviceId, { headers: { cookie: foreign } })).status, 404);
+    }
+    assert.equal((await fetch(f.base + '/api/files/upload?deviceId=' + deviceId, {
+      method: 'POST', body: Buffer.from('x'), headers: { cookie: foreign, origin: f.origin, 'content-type': 'application/octet-stream' },
+    })).status, 404);
+  }
+  assert.equal((await f.post('desktop-ticket', { deviceId, password: 'test' }, alice)).status, 400);
+  assert.equal((await f.post('desktop-ticket', {}, alice)).status, 200);
+  assert.equal((await f.post('terminal-ticket', {}, alice)).status, 200);
+  const { ticket } = await (await f.post('ssh-ticket', {}, alice)).json();
+  const socket = new WebSocket(f.base.replace('http', 'ws') + '/ws/ssh');
+  t.after(() => socket.terminate());
+  await once(socket, 'open'); socket.send(JSON.stringify({ ticket }));
+  await once(socket, 'message');
+  const closed = once(socket, 'close');
+  await f.post('users/enabled', { username: 'alice', enabled: false }, admin);
+  await closed;
+  await assert.rejects(loginWithKey(f.base, target.identity, 'device'), /401/);
+  assert.equal((await f.status(alice)).status, 401);
+  assert.equal((await f.status(bob)).status, 200);
+  assert.equal((await f.post('users/delete', { username: 'alice' }, admin)).status, 409);
+  const restored = await loadDevices({ origin: f.origin, stateFile: f.stateFile, adminKeys: [f.admin], device: f.device });
+  assert.equal(restored.active('alice'), false);
+  assert.equal(restored.owned('alice')[0].id, deviceId);
+  assert.equal((await restored.ssh(restored.entries.get(deviceId))).username, 'test');
+  assert.doesNotMatch(await readFile(f.stateFile + '.devices', 'utf8'), /PRIVATE KEY|privateKey/);
+});
+
+test('configured admin key can be retired persistently after adding a backup', async (t) => {
+  const f = await fixture(t);
+  const original = await loginWithKey(f.base, f.admin.identity);
+  const backup = await key(f.directory, 'recovery');
+  assert.equal((await f.post('users/issue', userKey('admin', backup), original.cookie)).status, 200);
+  const active = await userLogin(f, 'admin', backup);
+  assert.equal((await f.post('users/revoke', { username: 'admin', keyId: f.admin.id }, active.cookie)).status, 200);
+  assert.equal((await f.status(original.cookie)).status, 401);
+  const restored = await loadDevices({ origin: f.origin, stateFile: f.stateFile, adminKeys: [f.admin], device: f.device });
+  assert.ok(!restored.loginKey('admin', f.admin.id));
+  assert.ok(restored.loginKey('admin', backup.id));
+  assert.equal((await f.post('users/revoke', { username: 'admin', keyId: backup.id }, active.cookie)).status, 409);
 });

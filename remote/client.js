@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { once } from 'node:events';
 
-export async function openSshTunnel({ url, identity: identityPath, port = 2222, deviceId, allowLocal = false, log = console.log }) {
+export async function openSshTunnel({ url, identity: identityPath, port = 2222, deviceId, user, allowLocal = false, log = console.log }) {
   const parsed = new URL(url);
   if (parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('无效的站点地址');
   if (parsed.protocol !== 'https:' && !(allowLocal && parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1')) throw new Error('请使用 HTTPS 地址');
@@ -23,7 +23,7 @@ export async function openSshTunnel({ url, identity: identityPath, port = 2222, 
     if (!response.ok) throw new Error(`远程验证失败 (${response.status})`);
     return response;
   };
-  const { id, challenge } = await (await api('/api/challenge', { role: 'admin', keyId: identity.keyId })).json();
+  const { id, challenge } = await (await api('/api/challenge', { role: 'user', username: user || identity.username || 'admin', keyId: identity.keyId })).json();
   const response = await api('/api/verify', { id, signature: sign(null, Buffer.from(challenge), privateKey).toString('base64') });
   const { expires } = await response.json();
   const cookie = response.headers.getSetCookie()[0]?.split(';')[0];
@@ -101,7 +101,7 @@ ${devices.map((device) => `${device.id}  ${device.name}`).join('\n')}` : '没有
   const username = /^[a-zA-Z0-9_.-]+$/.test(target?.desktopUser || '') ? target.desktopUser : 'your-user';
   if (target) log(`目标设备：${target.name}`);
   log(`SSH 隧道已就绪：ssh -p ${server.address().port} -o HostKeyAlias=${alias} ${username}@127.0.0.1`);
-  log('保留此窗口；关闭窗口即关闭隧道。仍需使用目标设备的 SSH 密钥或密码。');
+  log('保留此窗口；关闭窗口即关闭隧道。请使用目标设备的 SSH 密钥连接。');
   const stop = async () => {
     clearTimeout(expiry);
     for (const tcp of connections) tcp.destroy();
@@ -117,11 +117,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2);
   const option = (name, fallback) => { const at = args.indexOf(name); return at < 0 ? fallback : args[at + 1]; };
   if (!option('--identity')) {
-    console.log('用法：node umeko-remote.mjs --identity /path/admin.umeko-key [--url https://umekolab.cn/remote] [--device DEVICE_ID] [--port 2222]');
+    console.log('用法：node umeko-remote.mjs --identity /path/admin.umeko-key [--user admin] [--url https://umekolab.cn/remote] [--device DEVICE_ID] [--port 2222]');
     process.exit(1);
   }
   try {
-    const { stop } = await openSshTunnel({ url: option('--url', 'https://umekolab.cn/remote'), identity: option('--identity'), port: option('--port', 2222), deviceId: option('--device') });
+    const { stop } = await openSshTunnel({ url: option('--url', 'https://umekolab.cn/remote'), identity: option('--identity'), port: option('--port', 2222), user: option('--user'), deviceId: option('--device') });
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop().then(() => process.exit(0)));
   } catch (error) { console.error(error.message); process.exit(1); }
 }

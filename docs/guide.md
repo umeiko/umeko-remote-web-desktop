@@ -1,27 +1,39 @@
 # 私人远程工作台
 
-远程工作台供电脑所有者出差时使用，通过专属密钥登录。它作为独立服务运行，默认入口为站点的 `/remote/`。
+远程工作台通过用户名和 Ed25519 密钥登录。它作为独立服务运行，默认入口为站点的 `/remote/`。
 
 ## 日常使用
 
 1. 在家中电脑打开 **Umeko 远程连接器**。点击“开启开机自启动”，以后开机会自动建立连接，无需显示器或登录桌面。
 2. 电脑需要持续供电、联网，并避免自动休眠。连接器不能从关机状态启动电脑。
-3. 在出差设备打开工作台，选择自己的 `admin.umeko-key` 文件登录。
+3. 在出差设备打开工作台，输入工作台用户名并选择管理员交付的 `.umeko-key` 文件。
 4. 在「连接目标」选择设备。工作台显示所选设备的在线状态、系统运行时间，以及 SSH、桌面服务状态。
-5. 点击“连接桌面”，输入目标设备的系统账号和密码；也可将密码留空，在 xrdp 登录画面中输入。
+5. 点击“连接桌面”，在目标设备的 xrdp 登录画面中完成系统验证。
 6. 使用完毕后断开桌面并退出工作台。本机点击“断开”会关闭全部反向连接。开启自启动后，关闭窗口仍保持后台连接；未开启时关闭窗口会断开。
 
 离线表示连接器不可达，可能是关机、断网、休眠或连接器未运行。页面不会把“离线”直接解释成“已关机”。网络恢复后，连接器自动重连。
 
 浏览器内的桌面由已有的 **xrdp** 服务提供，可能是单独的图形会话，不保证与物理显示器上的桌面相同。工作台支持键盘、鼠标、触摸、全屏和文本剪贴板。远程 MATE 会话独立启动 Fcitx5 拼音输入法；点击桌面工具栏“中/英”或按 Ctrl + 空格切换，输入拼音后用空格选择候选词。网页“键盘”输入框也支持在出差设备上输入中文后发送。
 
+## 账号与密钥
+
+原有 `adminKeys` 对应用户名 `admin`。原有固定设备、未记录归属的历史设备和 `webSshByDevice` 保留在该账号下。原连接器无需重新登记。独立 LAN 入口仍仅供管理员使用，不读取公网用户列表。
+
+1. 管理员登录后打开「用户与密钥」，选择「新建用户」。填写用户名和首把密钥的名称，例如“出差笔记本”。用户名不区分大小写，长度 1–32 个字符，支持英文字母、数字、下划线和短横线，以字母或数字开头。
+2. 浏览器生成 Ed25519 密钥对，网关只接收登录公钥。下载的 `.umeko-key` 文件包含私钥，请通过安全渠道交付。当前管理弹窗可以再次下载刚签发的那把密钥，切换用户、再次发放或关闭弹窗后无法找回。遗失时请撤销旧密钥并补发。
+3. 在左侧选择存量用户，在右侧查看密钥名称、ID、发放时间或增发密钥。每人最多保留 32 把。按行删除时，该密钥的现有会话及未使用连接票据立即失效，其他密钥不受影响。最后一把管理员密钥无法删除。更换管理员密钥时请先用备用密钥验证登录。
+4. 停用普通账号会断开该用户所有跳板、会话和票据，保留其设备归属。重新启用后，运行中的跳板会自动重连。永久删除用户前，须先由本人解除所有设备授权，再由管理员停用并删除账号。普通用户无法自行注册或增发登录密钥。
+5. 管理员能看到每个账号的设备数量。状态、设备名称、SSH 与文件管理、桌面和隧道的授权范围均限于当前登录账号。每个账号最多登记 64 台设备。
+
+工作台只接受密钥签名。目标 Linux 系统的登录验证由其 SSH 或 xrdp 服务负责。工作台不收集系统密码。命令行客户端可用 `--user` 指定账号，新发的密钥也包含账号名。
+
 ## 新增 Linux 设备
 
-每台设备单独生成 Ed25519 设备密钥。登录工作台后，使用「添加设备」选择该机器生成的 `device-public.json`。可以改显示名称，之后网关就会接受该设备的签名握手。这样登记的设备可在网页取消授权。网关会立即关闭该设备的桌面、SSH 和文件连接。原配置里的设备继续使用原来的密钥与名称。
+每台设备单独生成 Ed25519 设备密钥。登录工作台后，使用「部署跳板」选择该机器生成的 `device-public.json`。可以改显示名称，之后网关就会接受该设备的签名握手。这样登记的设备可在网页取消授权。网关会立即关闭该设备的桌面、SSH 和文件连接。原配置里的设备继续使用原来的密钥与名称。
 
-从 [GitHub Releases](https://github.com/umeiko/umeko-remote-web-desktop/releases) 下载与设备架构匹配的压缩包和同版本的 `SHA256SUMS`。Linux `aarch64` 对应 `arm64`，`x86_64` 对应 `amd64`。连接器包含 Node.js 运行时，系统需要 glibc 2.28 或更新版本和 systemd。
+在「部署跳板」复制带有当前网关和用户名的部署提示词，或从页面和 [GitHub Releases](https://github.com/umeiko/umeko-remote-web-desktop/releases) 下载与设备架构匹配的压缩包和同版本的 `SHA256SUMS`。Linux `aarch64` 对应 `arm64`，`x86_64` 对应 `amd64`。连接器包含 Node.js 运行时，系统需要 glibc 2.28 或更新版本和 systemd。
 
-以下命令以 ARM64 包为例。将网关 URL 和设备名称替换为实际值。
+以下命令以 ARM64 包为例。将网关 URL、设备名称和工作台用户名 `alice` 替换为实际值。连接器 v1.2.0 起会对网关地址、账号及设备 ID 签名。普通账号须使用带签名的登记文件。
 
 ```bash
 grep '  umeko-remote-agent-linux-arm64.tar.gz$' SHA256SUMS | sha256sum -c -
@@ -31,11 +43,11 @@ cd umeko-remote-install
 sudo install -m 0755 umeko-remote-agent /usr/local/bin/umeko-remote-agent
 getent passwd umeko-remote-agent >/dev/null || sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin umeko-remote-agent
 sudo install -d -m 0700 -o umeko-remote-agent -g umeko-remote-agent /etc/umeko-remote-agent
-sudo -u umeko-remote-agent /usr/local/bin/umeko-remote-agent init /etc/umeko-remote-agent https://your-domain.example/remote 'ARM 服务器'
+sudo -u umeko-remote-agent /usr/local/bin/umeko-remote-agent init /etc/umeko-remote-agent https://your-domain.example/remote 'ARM 服务器' alice
 sudo install -m 0644 umeko-remote-agent.service /etc/systemd/system/umeko-remote-agent.service
 ```
 
-将 `/etc/umeko-remote-agent/device-public.json` 交给网关管理员登记。私钥 `device.umeko-key` 留在本机。登记后启用服务。
+在自己的工作台选择 `/etc/umeko-remote-agent/device-public.json` 或粘贴该文件中的公钥 JSON 进行登记。私钥 `device.umeko-key` 留在本机。登记后启用服务。
 
 ```bash
 sudo systemctl daemon-reload
@@ -52,14 +64,16 @@ sudo journalctl -u umeko-remote-agent.service -n 30 --no-pager
 
 点击“管理文件”，或桌面工具栏“文件”，可在电脑的不同目录之间切换。支持输入绝对路径、返回主目录或上一级、显示隐藏文件、新建文件夹、批量选择文件上传和下载。权限与配置的系统用户相同。上传直接流式写入目标目录，使用临时文件并在成功后重命名；同名文件拒绝覆盖，取消或失败会清理临时文件。每个上传文件最多 2 GiB，页面显示上传进度并提供取消按钮。下载也直接流式传输，不保存在云端磁盘。
 
-网页 SSH / SFTP 通过既有连接器的 SSH 通道访问本机，只在云端配置专用 SSH 凭据，并按设备固定验证 Ed25519 SSH 主机指纹。网站登录私钥仍只在浏览器签名。退出或登录到期会关闭网页终端和文件连接。
+网页 SSH / SFTP 通过既有连接器的 SSH 通道访问本机，每台机器独立配置 SSH 凭据，并固定验证 Ed25519 SSH 主机指纹。网站登录私钥仍只在浏览器签名。退出或登录到期会关闭网页终端和文件连接。
+
+自行登记的跳板可点击「配置网页 SSH 与文件管理」。在目标机可信终端运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256`，填入输出中 `SHA256` 开头的指纹和目标系统用户名。将生成的授权公钥整行追加到对应用户的 `~/.ssh/authorized_keys`，保留原有内容。授权行只允许回环地址并限制 SSH 转发。网关保管这台设备的专用 SSH 私钥。替换主机指纹前通过可信渠道核对设备身份。取消设备授权时请从目标机器移除该公钥行。
 
 ## SSH 与 VS Code
 
 在工作台展开“原生 SSH 连接方法”，下载独立的 `umeko-remote.mjs`。出差设备需要 Node.js 22 或更高版本，不需要安装 npm 依赖。
 
 ```bash
-node umeko-remote.mjs --identity /path/to/admin.umeko-key --url https://your-domain.example/remote --device DEVICE_ID
+node umeko-remote.mjs --user admin --identity /path/to/admin.umeko-key --url https://your-domain.example/remote --device DEVICE_ID
 ```
 
 隧道工具只监听出差设备的 `127.0.0.1:2222`。保持窗口打开，在另一个终端连接：
@@ -89,12 +103,16 @@ Host umeko-home
 - `device.umeko-key`：单台设备的连接器私钥，留在生成它的机器上。设备身份不能作为网页管理身份登录。
 - 服务器配置保存管理员和可选的固定设备公钥。网页登记的设备公钥保存在 `stateFile` 旁的 `.devices` 文件中；可选的网页 SSH 使用独立的服务凭据。挑战 60 秒有效且只可使用一次；连接票据 30 秒有效且只可使用一次。
 - 管理会话使用 Secure、HttpOnly、SameSite=Strict Cookie，最长 8 小时。退出或到期会关闭该会话的连接。
-- 系统密码仅短暂用于建立当前 RDP 会话，不写入配置、日志或数据库。
+- 工作台和桌面票据接口不接受系统密码。短暂断线后目标系统可能要求重新验证。
 - 管理界面禁止跨站嵌入，API 和浏览器 WebSocket 校验 Origin。设备与 SSH CLI 通过签名身份或一次性票据验证。
 - 连接器仅转发预先配置的 `127.0.0.1` SSH / RDP 端口，不提供任意目标地址或任意命令执行接口。
 - 不新增公网 SSH、RDP、VNC 或 guacd 监听端口。可选的局域网 HTTPS 入口绑定私有 IPv4，并校验来源网段和站点地址。
 
-密钥文件遗失或泄露后，在安全的本地环境生成新密钥，将服务器相应公钥替换并重启 `umeko-remote`。重启会撤销全部会话和票据。不要把私钥、实际配置或系统密码提交到 Git。
+登录密钥遗失或泄露后，请管理员立即撤销并补发。全部管理员密钥遗失时，通过服务器管理通道向 `adminKeys` 添加新的独立公钥并重启。已撤销的密钥 ID 不可复用。
+
+请将 `stateFile` 配置在服务用户独占、可持久写入的目录。连同 `stateFile.users`（含初始管理员密钥的撤销记录）、`stateFile.devices`、`stateFile.ssh/` 及静态配置一起受保护地备份和恢复。丢失账号记录可能恢复已撤销的初始管理员权限。切勿将凭据或生产配置提交到 Git。此网关按单进程运行。
+
+跳板下载入口优先使用项目根目录 `downloads/` 中的两个发布压缩包与 `SHA256SUMS`，未配置镜像时跳转到对应版本的 GitHub Release。镜像文件须从同一次发布获取并校验。
 
 ## 部署
 
@@ -132,7 +150,7 @@ node remote/keys.js /private/path/umeko-remote
 
 在项目根目录运行 `npm ci --no-bin-links` 安装依赖，网页静态资源无需构建。
 
-启用网页终端和文件管理时，额外在服务器私密目录生成专用 OpenSSH Ed25519 密钥，将公钥加入家中电脑目标用户的 `~/.ssh/authorized_keys`。建议加 `from="127.0.0.1",restrict,pty` 限制，只允许现有连接器从本机回环接入，禁用端口、Agent 和 X11 转发并允许终端。云端私钥仅由工作台服务账号读取。静态设备可在 `devices` 对应条目下填 `webSsh`。网页登记的设备可用其公钥文件的 `id`，在网关配置内添加：
+启用网页终端和文件管理时，额外在服务器私密目录生成专用 OpenSSH Ed25519 密钥，将公钥加入家中电脑目标用户的 `~/.ssh/authorized_keys`。建议加 `from="127.0.0.1",restrict,pty` 限制，只允许现有连接器从本机回环接入，禁用端口、Agent 和 X11 转发并允许终端。云端私钥仅由工作台服务账号读取。静态设备可在 `devices` 对应条目下填 `webSsh`。原管理员账号的设备也可继续使用 `webSshByDevice` 配置。此类设备由管理员维护，例如
 
 ```json
 "webSshByDevice": {
@@ -232,13 +250,13 @@ journalctl -u umeko-remote -n 50 --no-pager
 
 集成测试覆盖签名认证、错误公钥、重放、角色隔离、跨域限制、在线状态、原生 SSH 流量、退出断连、设备断连及 guacd 握手，以及原网页登录会话在本机离线再上线、SSH 传输单独断开后的终端和 SFTP 重连。部署后应另外验证真实 xrdp 登录画面和 SSH 主机指纹。
 
-无法连接桌面时，检查本机 xrdp 是否监听配置端口、连接器是否在线、guacd 服务是否运行。网页无法登录时，确认使用管理员密钥、浏览器支持 Ed25519 Web Crypto，并检查域名是否与配置的 origin 完全一致。
+无法连接桌面时，检查本机 xrdp 是否监听配置端口、连接器是否在线、guacd 服务是否运行。网页无法登录时，确认用户名与密钥匹配、浏览器支持 Ed25519 Web Crypto，并检查域名是否与配置的 origin 完全一致。
 
 桌面顶栏的「连接」菜单显示到桌面网关的 RTT、实际桌面下行数据速率和当前分辨率。自动画质在链路拥塞或绘制积压时降低 JPEG 压缩质量上限，链路稳定后再逐步调高。也可选择「清晰」或「省流」。Guacamole 按区域决定使用 PNG 或 JPEG，因此下行速率会随画面变化。「应用分辨率」通过 RDP Display Update 通道调整桌面尺寸，短暂断线重连会沿用该尺寸。
 
 远程桌面获得焦点时，Mac 使用 `⌘C` / `⌘V`，Windows 和 Linux 使用 `Ctrl+C` / `Ctrl+V`。粘贴时先发送本机文字再发出远程粘贴快捷键，复制时等待远程返回文字并写入本机系统剪贴板。浏览器权限限制自动读取和写入，允许读取的浏览器还会在切回桌面后同步本机文字。遇到限制时，可用「剪贴板」里的「复制到本机」和「发送到远程剪贴板」。该功能传输纯文本。
 
-短暂断线后，工作台会在当前登录有效时重新申请一次性桌面票据。勾选自动重连并在工作台表单填写系统密码，可让重连带上该密码。密码仅保留在当前页面内存，手动断开、退出或关闭页面会清除。如果在 xrdp 的远端登录界面输入密码，浏览器重连时可能再次显示登录界面。
+短暂断线后，工作台会在当前登录有效时重新申请一次性桌面票据。工作台不会保存或自动提交系统密码。重连时可能再次显示 xrdp 系统登录界面。
 
 如果系统认证成功后马上断开，检查 `/var/log/xrdp-sesman.log` 和自己的 `~/.xorgxrdp.*.log`。MATE 在 xrdp 虚拟显示器上进行图形加速检查时，可能在 `gl_failed` 后以 139 退出；此时隧道仍然在线，真正结束的是桌面会话。对于使用 MATE 的 xrdp 会话，可以备份已有的 `~/startwm.sh` 后，采用 `remote/deploy/startwm.sh` 中的启动方式：独立 D-Bus 会话、强制 X11、软件渲染及 `--disable-acceleration-check`。这些环境变量只作用于远程桌面，不更改物理显示器上的 KDE 会话。不要在未备份用户自定义会话脚本时直接覆盖它。
 

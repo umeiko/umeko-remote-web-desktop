@@ -61,7 +61,6 @@ export async function registerRemoteTools(context) {
   async function connection(sessionId, deviceId) {
     const setting = settings.get(deviceId);
     if (!setting) throw error('此设备尚未配置网页 SSH 和文件管理', 409);
-    selectDevice(deviceId);
     requireOnline(deviceId);
     const id = `${sessionId}:${deviceId}`;
     const previous = connections.get(id);
@@ -101,9 +100,9 @@ export async function registerRemoteTools(context) {
     return state.ready;
   }
   async function withFiles(request, fn) {
-    const { id } = getSession(request);
+    const session = getSession(request);
     rateLimit(request, 'files', 180);
-    try { const state = await connection(id, selectDevice(request.query?.deviceId ?? request.body?.deviceId)); return await fn(state.sftp, state.username); }
+    try { const state = await connection(session.id, selectDevice(session, request.query?.deviceId ?? request.body?.deviceId)); return await fn(state.sftp, state.username); }
     catch (err) { throw fileError(err); }
   }
   app.get(`${base}/api/files`, async (request) => withFiles(request, async (sftp, username) => {
@@ -155,7 +154,7 @@ export async function registerRemoteTools(context) {
   }));
   app.post(`${base}/api/terminal-ticket`, async (request) => {
     const session = getSession(request); rateLimit(request, 'terminal', 20);
-    const deviceId = selectDevice(request.body?.deviceId);
+    const deviceId = selectDevice(session, request.body?.deviceId);
     if (!settings.has(deviceId)) throw error('此设备尚未配置网页 SSH', 409);
     requireOnline(deviceId);
     return { ticket: issueTicket({ role: 'terminal', sessionId: session.id, deviceId }) };
@@ -204,5 +203,18 @@ export async function registerRemoteTools(context) {
     });
   });
   return { enabled: (id) => settings.has(id), endSession, disconnect,
+    username: (id) => settings.get(id)?.username,
+    configure(id, setting) {
+      disconnect(id);
+      settings.set(id, { username: setting.username, hostKeySha256: setting.hostKeySha256,
+        privateKey: setting.private, publicKey: setting.public });
+    },
+    describe(id) {
+      const setting = settings.get(id);
+      if (!setting?.publicKey) return { configured: false };
+      return { configured: true, username: setting.username, hostKeySha256: setting.hostKeySha256,
+        authorizedKey: 'from="127.0.0.1",restrict,pty ' + setting.publicKey.trim() + ' umeko-' + id };
+    },
+    forget(id) { disconnect(id); if (settings.get(id)?.publicKey) settings.delete(id); },
     close() { for (const state of connections.values()) retire(state); } };
 }

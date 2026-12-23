@@ -3,13 +3,14 @@ import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
 import { createWebSocketStream } from 'ws';
 import { readFile, mkdir, writeFile, rename } from 'node:fs/promises';
+import { createReadStream, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { pipeline } from 'node:stream';
-import { digest, randomToken, verifySignature } from './auth.js';
+import { accountName, digest, randomToken, verifySignature } from './auth.js';
 import { loadDevices } from './devices.js';
 import { registerRemoteTools } from './tools.js';
 import { desktopOutput, GuacParser, instruction, openDesktop } from './guacamole.js';
@@ -87,10 +88,13 @@ export async function createRemoteServer(config) {
       }
     } catch { /* First start or unavailable status history. */ }
   }
-  function selectDevice(id) {
-    if (id === undefined && devices.size === 1) return devices.keys().next().value;
-    if (id === undefined) throw fail('请选择要连接的设备', 409);
-    if (typeof id !== 'string' || !devices.has(id)) throw fail('设备不存在或已取消授权', 404);
+  function selectDevice(session, id) {
+    if (id === undefined) {
+      const mine = registry.owned(session.username);
+      if (mine.length !== 1) throw fail('请选择要连接的设备', 409);
+      return mine[0].id;
+    }
+    if (typeof id !== 'string' || devices.get(id)?.owner !== session.username) throw fail('设备不存在或已取消授权', 404);
     return id;
   }
   function requireOnline(id) {
@@ -136,6 +140,11 @@ export async function createRemoteServer(config) {
     if (!session || session.expires <= Date.now()) { endSession(id); throw fail('请使用密钥登录', 401); }
     return { ...session, id };
   }
+  function requireAdmin(request) {
+    const session = getSession(request);
+    if (session.username !== 'admin' || !registry.canEnroll) throw fail('仅网关管理员可以管理用户', 403);
+    return session;
+  }
   function issueTicket(value, ttl = 30000) {
     if (tickets.size >= 256) throw fail('连接请求过多', 429);
     const ticket = randomToken();
@@ -148,6 +157,10 @@ export async function createRemoteServer(config) {
     tickets.delete(id);
     if (!ticket || ticket.role !== role || ticket.expires <= Date.now()) throw fail('连接凭据已过期', 401);
     if (ticket.sessionId && (!sessions.has(ticket.sessionId) || sessions.get(ticket.sessionId).expires <= Date.now())) throw fail('登录已过期', 401);
+    if (ticket.deviceId && (!registry.active(devices.get(ticket.deviceId)?.owner) ||
+        (ticket.sessionId && devices.get(ticket.deviceId)?.owner !== sessions.get(ticket.sessionId)?.username))) {
+      throw fail('设备授权已失效', 401);
+    }
     return ticket;
   }
   const track = (socket, sessionId) => {
@@ -180,8 +193,23 @@ export async function createRemoteServer(config) {
     persist();
     app.log.info({ deviceId: state.id }, 'Remote device disconnected');
   }
+  function revokeDevice(id) {
+    for (const [key, ticket] of tickets) if (ticket.deviceId === id) tickets.delete(key);
+    for (const [key, challenge] of challenges) if (challenge.role === 'device' && challenge.keyId === id) challenges.delete(key);
+    const state = connected.get(id);
+    if (state) { disconnectDevice(state); state.socket.close(1008, 'Device authorization revoked'); }
+  }
+  function invalidate(username, keyId) {
+    for (const [id, session] of sessions) {
+      if (session.username === username && (!keyId || session.keyId === keyId)) endSession(id);
+    }
+    for (const [id, item] of challenges) {
+      if (item.username === username && (!keyId || item.keyId === keyId)) challenges.delete(id);
+    }
+    if (!keyId) for (const device of registry.owned(username)) revokeDevice(device.id);
+  }
   async function openChannel(service, deviceId) {
-    selectDevice(deviceId);
+    if (!devices.has(deviceId)) throw fail('设备不存在', 404);
     if (lan) return connectLoopback(loopbackPorts[service]);
     requireOnline(deviceId);
     const state = connected.get(deviceId);
@@ -218,6 +246,7 @@ export async function createRemoteServer(config) {
   });
   const assets = {
     [`${base}/`]: ['web/index.html', 'text/html; charset=utf-8'],
+    [`${base}/accounts.js`]: ['web/accounts.js', 'text/javascript; charset=utf-8'],
     [`${base}/app.js`]: ['web/app.js', 'text/javascript; charset=utf-8'],
     [`${base}/desktop.js`]: ['web/desktop.js', 'text/javascript; charset=utf-8'],
     [`${base}/clipboard.js`]: ['web/clipboard.js', 'text/javascript; charset=utf-8'],
@@ -236,16 +265,29 @@ export async function createRemoteServer(config) {
     const data = await readFile(resolve(root, path));
     app.get(url, async (request, reply) => reply.type(type).send(data));
   }
+  const release = 'https://github.com/umeiko/umeko-remote-web-desktop/releases/download/v1.2.0/';
+  for (const asset of ['umeko-remote-agent-linux-amd64.tar.gz', 'umeko-remote-agent-linux-arm64.tar.gz', 'SHA256SUMS']) {
+    const file = resolve(root, '../downloads', asset);
+    app.get(`${base}/downloads/${asset}`, async (request, reply) => {
+      if (!existsSync(file)) return reply.redirect(release + asset);
+      return reply.header('Content-Disposition', 'attachment; filename="' + asset + '"')
+        .type(asset === 'SHA256SUMS' ? 'text/plain' : 'application/gzip').send(createReadStream(file));
+    });
+  }
   app.post(`${base}/api/challenge`, async (request) => {
     const { role, keyId } = request.body || {};
-    if (!['admin', 'device'].includes(role) || (lan && role === 'device') ||
-      typeof keyId !== 'string' || keyId.length > 100) throw fail('无效的密钥');
+    if (!['admin', 'user', 'device'].includes(role) || (lan && role === 'device') ||
+      Object.hasOwn(request.body || {}, 'password') || Object.hasOwn(request.body || {}, 'privateKey') ||
+      typeof keyId !== 'string' || !/^[0-9a-f]{24}$/.test(keyId)) throw fail('无效的密钥');
     rateLimit(request, role === 'device' ? 'device-challenge' : 'challenge', role === 'device' ? 180 : 20);
     if (challenges.size >= 2000) throw fail('请稍后再试', 429);
     const id = randomToken();
     const site = requestOrigin(request);
-    const challenge = `Umeko Remote v1\n${site}${base}\n${role}\n${randomToken()}`;
-    challenges.set(id, { challenge, role, keyId, site, ip: request.ip, expires: Date.now() + 60000 });
+    // The legacy travel client always authenticates as the configured administrator.
+    const username = role === 'device' ? null : accountName(request.body.username ?? (role === 'admin' ? 'admin' : ''));
+    if (role === 'admin' && username !== 'admin') throw fail('无效的身份', 400);
+    const challenge = ['Umeko Remote v2', site + base, role, username || '', keyId, randomToken()].join('\n');
+    challenges.set(id, { challenge, role, username, keyId, site, ip: request.ip, expires: Date.now() + 60000 });
     return { id, challenge };
   });
   app.post(`${base}/api/verify`, async (request, reply) => {
@@ -255,15 +297,17 @@ export async function createRemoteServer(config) {
     challenges.delete(id);
     if (!challenge || challenge.expires <= Date.now() || challenge.ip !== request.ip ||
       challenge.site !== requestOrigin(request)) throw fail('验证已过期，请重新选择密钥', 401);
-    const key = challenge.role === 'admin' ? config.adminKeys.find((key) => key.id === challenge.keyId)
-      : devices.get(challenge.keyId);
+    const device = devices.get(challenge.keyId);
+    const key = challenge.role === 'device' ? (registry.active(device?.owner) && device)
+      : registry.loginKey(challenge.username, challenge.keyId);
+    if (Object.hasOwn(request.body || {}, 'password') || Object.hasOwn(request.body || {}, 'privateKey')) throw fail('仅支持密钥签名', 400);
     if (!key || typeof signature !== 'string' || !verifySignature(key.publicKey, challenge.challenge, signature)) throw fail('密钥验证失败', 401);
     if (challenge.role === 'device') return { ticket: issueTicket({ role: 'device', deviceId: key.id }) };
-    if (sessions.size >= 64) throw fail('登录会话过多', 429);
+    if (sessions.size >= 512 || [...sessions.values()].filter((s) => s.username === challenge.username).length >= 32) throw fail('登录会话过多', 429);
     const token = randomToken(), expires = Date.now() + sessionMs;
-    sessions.set(digest(token), { keyId: key.id, expires, sockets: new Set() });
+    sessions.set(digest(token), { username: challenge.username, keyId: key.id, expires, sockets: new Set() });
     reply.setCookie(cookieName, token, { path: `${base}/`, httpOnly: true, secure, sameSite: 'strict', maxAge: Math.floor(sessionMs / 1000) });
-    app.log.info('Remote administrator authenticated');
+    app.log.info('Remote workspace login succeeded');
     return { authenticated: true, expires };
   });
   app.get(`${base}/api/status`, async (request) => {
@@ -274,30 +318,58 @@ export async function createRemoteServer(config) {
       const [ssh, rdp] = await Promise.all([probe(loopbackPorts.ssh), probe(loopbackPorts.rdp)]);
       localStatus = { ssh, rdp, hostname: os.hostname(), platform: `${os.platform()} ${os.release()}`, uptime: Math.round(os.uptime()) };
     }
-    const list = [...devices.values()].map((device) => {
+    const list = registry.owned(session.username).map((device) => {
       const state = connected.get(device.id);
       return { id: device.id, name: device.name, online: !!(lan || state?.socket.readyState === 1),
         lastSeen: lastSeen.get(device.id) || null, connectedAt: state?.connectedAt || null,
         status: localStatus || state?.status || null, webTools: webTools.enabled(device.id),
-        desktopUser: device.desktopUser || '', managed: device.managed === true };
+        canSetSSH: !!device.managed && !registry.hasStaticSSH(device.id),
+        desktopUser: device.desktopUser || webTools.username(device.id) || '', managed: device.managed === true };
     });
-    return { authenticated: true, expires: session.expires, local: !!lan, canEnroll: registry.canEnroll,
+    return { authenticated: true, username: session.username, keyId: session.keyId,
+      initialKey: !!registry.loginKey(session.username, session.keyId)?.configured,
+      canManageUsers: registry.canEnroll && session.username === 'admin', expires: session.expires, local: !!lan, canEnroll: registry.canEnroll,
       devices: list, device: list[0] || null, webTools: list[0]?.webTools || false };
+  });
+  app.get(`${base}/api/users`, async (request) => {
+    requireAdmin(request);
+    return { users: registry.list() };
+  });
+  for (const action of ['create', 'issue', 'revoke', 'enabled', 'delete']) {
+    app.post(`${base}/api/users/${action}`, async (request) => {
+      requireAdmin(request);
+      rateLimit(request, 'account-management', 40);
+      return registry.manage(() => requireAdmin(request), action, request.body, invalidate);
+    });
+  }
+  app.post(`${base}/api/devices/rename`, async (request) => {
+    const session = getSession(request);
+    rateLimit(request, 'device-management', 30);
+    return registry.rename(selectDevice(session, request.body?.deviceId), request.body?.name, () => getSession(request));
+  });
+  app.get(`${base}/api/devices/ssh`, async (request) => {
+    const id = selectDevice(getSession(request), request.query?.deviceId);
+    return webTools.describe(id);
+  });
+  app.post(`${base}/api/devices/ssh`, async (request) => {
+    const id = selectDevice(getSession(request), request.body?.deviceId);
+    rateLimit(request, 'device-management', 30);
+    await registry.configureSSH(id, request.body, () => getSession(request), (setting) => webTools.configure(id, setting));
+    return webTools.describe(id);
   });
   app.post(`${base}/api/devices/register`, async (request, reply) => {
     getSession(request);
     rateLimit(request, 'device-management', 30);
-    const { id, name } = await registry.add(request.body);
+    const { id, name } = await registry.add(request.body, () => getSession(request));
     return reply.code(201).send({ id, name });
   });
   app.post(`${base}/api/devices/remove`, async (request) => {
     getSession(request);
     rateLimit(request, 'device-management', 30);
-    const deviceId = selectDevice(request.body?.deviceId);
-    await registry.remove(deviceId, (id) => {
-      for (const [key, ticket] of tickets) if (ticket.deviceId === id) tickets.delete(key);
-      const state = connected.get(id);
-      if (state) { disconnectDevice(state); state.socket.close(1008, 'Device authorization revoked'); }
+    const deviceId = selectDevice(getSession(request), request.body?.deviceId);
+    await registry.remove(deviceId, () => getSession(request), (id) => {
+      revokeDevice(id);
+      webTools.forget(id);
       lastSeen.delete(id);
       persist();
     });
@@ -311,18 +383,18 @@ export async function createRemoteServer(config) {
   app.post(`${base}/api/ssh-ticket`, async (request) => {
     rateLimit(request, 'ssh-ticket', 40);
     const session = getSession(request);
-    const deviceId = selectDevice(request.body?.deviceId);
+    const deviceId = selectDevice(session, request.body?.deviceId);
     requireOnline(deviceId);
     return { ticket: issueTicket({ role: 'ssh', sessionId: session.id, deviceId }) };
   });
   app.post(`${base}/api/desktop-ticket`, async (request) => {
     rateLimit(request, 'desktop', 10);
     const session = getSession(request);
-    const deviceId = selectDevice(request.body?.deviceId);
+    const deviceId = selectDevice(session, request.body?.deviceId);
     requireOnline(deviceId);
-    const { username = devices.get(deviceId).desktopUser || '', password = '', width, height, quality = 90 } = request.body || {};
-    if (typeof username !== 'string' || username.length > 128 || typeof password !== 'string' || password.length > 512) throw fail('登录信息格式不正确');
-    return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, deviceId, username, password,
+    const { width, height, quality = 90 } = request.body || {};
+    if (request.body?.password !== undefined) throw fail('工作台不接受系统密码');
+    return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, deviceId,
       width: bounded(width, 640, 3840, 1440), height: bounded(height, 480, 2160, 900),
       quality: bounded(quality, 30, 90, 90) }) };
   });
@@ -376,6 +448,7 @@ export async function createRemoteServer(config) {
     try { checkOrigin(request, false); rateLimit(request, 'ssh-ws', 60); } catch { return socket.close(1008); }
     firstMessage(socket, async ({ ticket }) => {
       const { sessionId, deviceId } = takeTicket(ticket, 'ssh');
+      if (request.cookies[cookieName] && getSession(request).id !== sessionId) throw fail('Invalid session');
       track(socket, sessionId);
       if (socket.readyState !== 1) return;
       const channel = await openChannel('ssh', deviceId);
@@ -425,7 +498,6 @@ export async function createRemoteServer(config) {
           onCapabilities: (capabilities) => {
             if (telemetry === true) output.control({ type: 'desktop', ...capabilities });
           } });
-        credentials.password = '';
         if (socket.readyState !== 1) return cleanup();
         let lastProbe = 0;
         const input = new GuacParser(([opcode, ...args]) => {
@@ -447,7 +519,6 @@ export async function createRemoteServer(config) {
         opened = true;
         app.log.info('Remote desktop opened');
       } catch {
-        credentials.password = '';
         if (socket.readyState === 1) socket.send(instruction('error', '桌面连接失败，请检查本机服务或登录信息', 512));
         socket.close(1011, 'Desktop unavailable'); cleanup();
       }
@@ -455,6 +526,9 @@ export async function createRemoteServer(config) {
   });
   webTools = await registerRemoteTools({ app, base, webSsh, getSession, checkOrigin, rateLimit, selectDevice, requireOnline,
     openChannel, issueTicket, takeTicket, track, firstMessage });
+  for (const item of devices.values()) {
+    if (item.sshRef && !registry.hasStaticSSH(item.id)) webTools.configure(item.id, await registry.ssh(item));
+  }
   const heartbeat = setInterval(() => {
     const now = Date.now();
     for (const [id, value] of challenges) if (value.expires <= now) challenges.delete(id);

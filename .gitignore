@@ -21,3 +21,9 @@ agent.json
 public-keys.json
 
 /dist/
+
+/downloads/
+*.devices
+*.users
+*.ssh/
+device-public.json
