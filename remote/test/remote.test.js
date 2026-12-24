@@ -187,56 +187,66 @@ test('one-time SSH tickets cannot be replayed and logout closes active tunnels',
   assert.equal((await closed)[0], 1008);
 });
 
-test('desktop performs guacd handshake, relays the RDP port and handles internal pings locally', async (t) => {
-  const peers = new Set();
-  let rdpData = '', keyData = '', portFromHandshake;
-  const rdp = net.createServer((peer) => { peers.add(peer); peer.on('close', () => peers.delete(peer)); peer.on('data', (data) => { rdpData += data; }); });
-  const rdpPort = await listen(rdp);
-  const guacd = net.createServer((socket) => {
-    peers.add(socket); socket.on('close', () => peers.delete(socket));
-    const parser = new GuacParser(([opcode, ...args]) => {
-      if (opcode === 'select') socket.write(instruction('args', 'VERSION_1_5_0', 'hostname', 'port', 'username', 'password', 'umeko-image-quality'));
-      if (opcode === 'connect') {
-        assert.equal(args[0], 'VERSION_1_5_0'); assert.equal(args[1], '127.0.0.1');
-        assert.equal(args[3], ''); assert.equal(args[4], ''); assert.equal(args[5], '52');
-        portFromHandshake = Number(args[2]);
-        const peer = net.connect({ host: '127.0.0.1', port: portFromHandshake });
-        peers.add(peer); peer.on('close', () => peers.delete(peer));
-        peer.once('connect', () => { peer.write('RDP-TEST'); socket.write(instruction('ready', 'test-uuid') + instruction('size', 0, 1024, 768)); });
-      }
-      if (opcode === 'key') keyData = args.join(',');
-      assert.notEqual(opcode, '', 'internal pings must never reach guacd');
+for (const [name, login] of [['interactive', {}], ['automatic', { username: 'local-user', password: 'test,🔐;中文' }]]) {
+  test(`desktop ${name} login forwards the correct guacd credentials, relays RDP and handles pings`, async (t) => {
+    const peers = new Set();
+    let rdpData = '', keyData = '', portFromHandshake;
+    const rdp = net.createServer((peer) => { peers.add(peer); peer.on('close', () => peers.delete(peer)); peer.on('data', (data) => { rdpData += data; }); });
+    const rdpPort = await listen(rdp);
+    const guacd = net.createServer((socket) => {
+      peers.add(socket); socket.on('close', () => peers.delete(socket));
+      const parser = new GuacParser(([opcode, ...args]) => {
+        if (opcode === 'select') socket.write(instruction('args', 'VERSION_1_5_0', 'hostname', 'port', 'username', 'password', 'umeko-image-quality', 'disable-auth'));
+        if (opcode === 'connect') {
+          assert.equal(args[0], 'VERSION_1_5_0'); assert.equal(args[1], '127.0.0.1');
+          assert.equal(args[3], login.username || '');
+          assert.equal(args[4], login.password || '');
+          assert.equal(args[5], '52');
+          assert.equal(args[6], login.password ? 'false' : 'true');
+          portFromHandshake = Number(args[2]);
+          const peer = net.connect({ host: '127.0.0.1', port: portFromHandshake });
+          peers.add(peer); peer.on('close', () => peers.delete(peer));
+          peer.once('connect', () => { peer.write('RDP-TEST'); socket.write(instruction('ready', 'test-uuid') + instruction('size', 0, 1024, 768)); });
+        }
+        if (opcode === 'key') keyData = args.join(',');
+        assert.notEqual(opcode, '', 'internal pings must never reach guacd');
+      });
+      socket.on('data', (data) => parser.receive(data.toString()));
     });
-    socket.on('data', (data) => parser.receive(data.toString()));
+    const guacdPort = await listen(guacd);
+    const f = await fixture(t, { guacdPort });
+    t.after(() => { for (const peer of peers) peer.destroy(); rdp.close(); guacd.close(); });
+    const target = await key(f.directory, 'desktop-target');
+    const { cookie } = await loginWithKey(f.base, f.admin.identity);
+    assert.equal((await f.post('devices/register', { id: target.id, publicKey: target.publicKey, name: 'RDP target' }, cookie)).status, 201);
+    const stop = await startAgent({ url: f.base, identity: target.path, allowLocal: true, sshPort: rdpPort, rdpPort }, () => {});
+    t.after(stop);
+    await until(async () => (await (await f.status(cookie)).json()).devices.find((device) => device.id === target.id)?.online);
+    assert.equal((await f.post('desktop-ticket', { deviceId: f.device.id }, cookie)).status, 409);
+    const result = await (await f.post('desktop-ticket', { deviceId: target.id, ...login, width: 1024, height: 768, quality: 52 }, cookie)).json();
+    assert.deepEqual(Object.keys(result), ['ticket']);
+    const { ticket } = result;
+    for (const response of [await (await f.status(cookie)).text(), await readFile(f.stateFile + '.devices', 'utf8')]) {
+      assert.ok(!response.includes('test,🔐;中文'));
+    }
+    const socket = new WebSocket(`${f.base.replace('http', 'ws')}/ws/desktop`, { headers: { cookie, origin: f.origin } });
+    t.after(() => socket.terminate());
+    let output = '';
+    const controls = [];
+    socket.on('message', (data, binary) => {
+      if (binary) controls.push(JSON.parse(data.toString()));
+      else output += data;
+    });
+    await once(socket, 'open'); socket.send(JSON.stringify({ ticket, telemetry: true }));
+    await until(() => output.includes('test-uuid') && rdpData === 'RDP-TEST');
+    assert.deepEqual(controls[0], { type: 'desktop', imageQuality: true });
+    assert.ok(portFromHandshake > 0);
+    socket.send(instruction('', 'ping', '12345'));
+    await until(() => controls.some((control) => control.type === 'pong' && control.stamp === '12345'));
+    socket.send(instruction('key', 97, 1));
+    await until(() => keyData === '97,1');
   });
-  const guacdPort = await listen(guacd);
-  const f = await fixture(t, { guacdPort });
-  t.after(() => { for (const peer of peers) peer.destroy(); rdp.close(); guacd.close(); });
-  const target = await key(f.directory, 'desktop-target');
-  const { cookie } = await loginWithKey(f.base, f.admin.identity);
-  assert.equal((await f.post('devices/register', { id: target.id, publicKey: target.publicKey, name: 'RDP target' }, cookie)).status, 201);
-  const stop = await startAgent({ url: f.base, identity: target.path, allowLocal: true, sshPort: rdpPort, rdpPort }, () => {});
-  t.after(stop);
-  await until(async () => (await (await f.status(cookie)).json()).devices.find((device) => device.id === target.id)?.online);
-  assert.equal((await f.post('desktop-ticket', { deviceId: f.device.id }, cookie)).status, 409);
-  const { ticket } = await (await f.post('desktop-ticket', { deviceId: target.id, width: 1024, height: 768, quality: 52 }, cookie)).json();
-  const socket = new WebSocket(`${f.base.replace('http', 'ws')}/ws/desktop`, { headers: { cookie, origin: f.origin } });
-  t.after(() => socket.terminate());
-  let output = '';
-  const controls = [];
-  socket.on('message', (data, binary) => {
-    if (binary) controls.push(JSON.parse(data.toString()));
-    else output += data;
-  });
-  await once(socket, 'open'); socket.send(JSON.stringify({ ticket, telemetry: true }));
-  await until(() => output.includes('test-uuid') && rdpData === 'RDP-TEST');
-  assert.deepEqual(controls[0], { type: 'desktop', imageQuality: true });
-  assert.ok(portFromHandshake > 0);
-  socket.send(instruction('', 'ping', '12345'));
-  await until(() => controls.some((control) => control.type === 'pong' && control.stamp === '12345'));
-  socket.send(instruction('key', 97, 1));
-  await until(() => keyData === '97,1');
-});
+}
 
 test('desktop traffic pauses under backpressure, resumes in order, and times out a sustained stall', async () => {
   const events = [];
@@ -379,7 +389,12 @@ test('device ownership covers desktop, native and web SSH, SFTP, enrollment, rev
       method: 'POST', body: Buffer.from('x'), headers: { cookie: foreign, origin: f.origin, 'content-type': 'application/octet-stream' },
     })).status, 404);
   }
-  assert.equal((await f.post('desktop-ticket', { deviceId, password: 'test' }, alice)).status, 400);
+  for (const login of [{ password: {} }, { username: '', password: 'test' }, { username: 'x'.repeat(129) },
+    { password: 'x'.repeat(513) }, { password: 'x\0y' }]) {
+    assert.equal((await f.post('desktop-ticket', { deviceId, ...login }, alice)).status, 400);
+  }
+  assert.equal((await f.post('desktop-ticket', { deviceId, password: 'test' }, alice)).status, 200);
+  assert.equal((await f.post('desktop-ticket', { deviceId, username: 'local', password: 'test' }, bob)).status, 404);
   assert.equal((await f.post('desktop-ticket', {}, alice)).status, 200);
   assert.equal((await f.post('terminal-ticket', {}, alice)).status, 200);
   const { ticket } = await (await f.post('ssh-ticket', {}, alice)).json();

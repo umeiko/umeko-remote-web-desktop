@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 const base = location.pathname.replace(/\/+$/, '');
 let account = null, identity = null, expires = 0, client = null, keyboard = null, noticeTimer;
 let selected = null, deviceList = [], local = false, statusRequest = 0;
+// Opt-in, per-device credentials exist only for this tab and this account.
+const desktopLogins = new Map();
 let publicDevice = null, deviceFileRead = 0;
 let pointerCleanup = [], desktop = null, attempt = null, keySelection = 0;
 const textInput = $('desktop-text-input');
@@ -22,6 +24,8 @@ async function api(path, data) {
 }
 function signedOut() {
   UmekoAccounts.reset();
+  desktopLogins.clear();
+  $('desktop-form').reset();
   account = null; identity = null; ++keySelection;
   $('login-form').reset(); $('file-name').textContent = '选择 .umeko-key 密钥文件';
   $('login-button').disabled = true; $('login-button').textContent = '选择密钥后安全登录';
@@ -40,6 +44,9 @@ function elapsed(seconds) {
 }
 function renderDevices() {
   const selector = $('device-select');
+  for (const id of desktopLogins.keys()) {
+    if (!deviceList.some((device) => device.id === id)) desktopLogins.delete(id);
+  }
   const current = [...selector.options].map((option) => [option.value, option.textContent]);
   const options = deviceList.map(({ id, name, online }) => [id, `${name} · ${online ? '在线' : '离线'}`]);
   if (JSON.stringify(current) !== JSON.stringify(options)) {
@@ -229,10 +236,19 @@ function showDesktopLogin() {
   const target = desktop?.device || selected;
   if (!target) return;
   $('desktop-target').textContent = `连接 ${target.name}`;
+  const saved = desktopLogins.get(target.id);
+  $('desktop-user').value = desktop?.username || saved?.username || target.desktopUser || '';
+  $('desktop-password').value = saved?.password || '';
+  $('desktop-remember').checked = !!saved;
   $('desktop-login').showModal();
+  if ($('desktop-user').value && !saved) $('desktop-password').focus();
 }
 $('connect-desktop').addEventListener('click', showDesktopLogin);
 $('cancel-desktop').addEventListener('click', () => $('desktop-login').close());
+$('desktop-login').addEventListener('close', () => {
+  $('desktop-password').value = '';
+  $('desktop-user').value = '';
+});
 
 const retryDelays = [1000, 2400, 5000, 9500, 15000];
 const desktopUrl = `${location.origin.replace(/^http/, 'ws')}${base}/ws/desktop`;
@@ -260,6 +276,7 @@ function closeDesktopMenus() {
 
 function releaseConnection() {
   if (attempt) {
+    attempt.password = '';
     attempt.clipboard?.close();
   }
   $('clipboard-text').value = '';
@@ -269,6 +286,7 @@ function releaseConnection() {
   keyboard?.reset();
   resetText();
   if (client) {
+    client.onrequired = null;
     client.onstatechange = null;
     client.onerror = null;
     client.disconnect();
@@ -279,6 +297,7 @@ function releaseConnection() {
 function disconnectDesktop() {
   if (desktop) {
     clearTimeout(desktop.timer);
+    desktop.password = '';
     desktop = null;
   }
   releaseConnection();
@@ -343,6 +362,7 @@ function endAttempt(current, message, retryable = true) {
     desktopState(`${message} · ${Math.ceil(delay / 1000)} 秒后重连（${context.retries}/${retryDelays.length}）`);
     context.timer = setTimeout(() => openDesktop(context), delay);
   } else {
+    context.password = '';
     desktopState(message);
     show('desktop-retry');
   }
@@ -356,14 +376,16 @@ async function openDesktop(context) {
     return;
   }
   context.waiting = false;
-  const current = { context, connectedAt: 0, size: context.size,
+  const current = { context, connectedAt: 0, password: context.password, size: context.size,
     quality: UmekoRemoteDesktop.imageQuality(context.mode, context.tier) };
   attempt = current;
   desktopState(context.retries ? '正在重新连接本机桌面…' : '正在连接…');
   try {
     const { ticket } = await api('desktop-ticket', {
       ...current.size, deviceId: context.device.id, quality: current.quality,
+      username: context.username, password: current.password,
     });
+    if (!context.auto) context.password = '';
     if (attempt !== current) return;
     const tunnel = UmekoRemoteDesktop.createTunnel({
       url: desktopUrl, ticket,
@@ -398,6 +420,7 @@ async function openDesktop(context) {
     desktopClient.onstatechange = (state) => {
       if (state === Guacamole.Client.State.CONNECTED) {
         current.connectedAt = performance.now();
+        current.password = '';
         desktopState('已连接');
         applyDesktopSize(current);
         applyImageQuality(current);
@@ -409,11 +432,13 @@ async function openDesktop(context) {
       }
     };
     desktopClient.onrequired = (parameters) => {
-      desktopState('正在打开系统登录界面…');
+      if (attempt !== current) return;
+      const password = current.password || context.password;
+      desktopState(password ? '正在验证系统账号…' : '正在打开系统登录界面…');
       for (const name of parameters) {
         if (!['username', 'password', 'domain'].includes(name)) { notice('桌面网关请求了不支持的连接参数'); continue; }
         const writer = new Guacamole.StringWriter(desktopClient.createArgumentValueStream('text/plain', name));
-        writer.sendText('');
+        writer.sendText(name === 'password' ? password : name === 'username' && password ? context.username : '');
         writer.sendEnd();
       }
     };
@@ -443,10 +468,22 @@ $('desktop-form').addEventListener('submit', (event) => {
   event.preventDefault();
   const device = desktop?.device || selected;
   if (!device) return;
+  const username = $('desktop-user').value.trim();
+  const password = $('desktop-password').value;
+  if (password && !username) {
+    $('desktop-user').focus();
+    $('desktop-user').setCustomValidity('自动登录需要填写系统用户名');
+    $('desktop-user').reportValidity();
+    $('desktop-user').setCustomValidity('');
+    return;
+  }
+  if ($('desktop-remember').checked && username) desktopLogins.set(device.id, { username, password });
+  else desktopLogins.delete(device.id);
   const context = {
-    device,
+    device, username, password,
     auto: $('desktop-auto').checked, mode: $('desktop-quality').value, tier: 0, retries: 0,
   };
+  $('desktop-password').value = '';
   $('desktop-login').close();
   disconnectDesktop(); show('desktop-view');
   desktop = context;

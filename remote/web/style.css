@@ -11,6 +11,7 @@ body.tools-open{overflow:hidden}.tool-view{position:fixed;inset:0;z-index:2000;b
 
 .desktop-auto{display:flex;align-items:center;gap:8px;color:var(--text);font-size:13px}
 .desktop-auto input{accent-color:var(--green)}
+.desktop-auto + .desktop-auto { margin-top:10px }
 .desktop-toolbar {
   position:relative; z-index:1; flex:none; display:flex; align-items:center; gap:12px;
   min-height:48px; padding:6px 14px; background:#1c2024; border-bottom:1px solid #363b42; font-size:12px;

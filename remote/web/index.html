@@ -109,7 +109,18 @@
     </div>
     <p class="warning" id="ssh-error" role="alert"></p>
   </dialog>
-  <dialog id="desktop-login"><form id="desktop-form"><div class="dialog-heading"><h2 id="desktop-target">连接桌面</h2><button type="button" id="cancel-desktop" class="text-button" aria-label="取消连接">×</button></div><p class="muted">打开设备的系统登录界面，按目标系统的要求完成验证。</p><label class="desktop-auto"><input id="desktop-auto" type="checkbox" checked> 短暂断线时自动重连</label><button class="primary" type="submit">打开远程桌面 ↗</button></form></dialog>
+  <dialog id="desktop-login" aria-labelledby="desktop-target">
+    <form id="desktop-form" autocomplete="off">
+      <div class="dialog-heading"><h2 id="desktop-target">连接桌面</h2><button type="button" id="cancel-desktop" class="text-button" aria-label="取消连接">×</button></div>
+      <p class="muted">填写目标电脑的系统账号和密码即可自动登录。也可以留空，在远程桌面内登录。</p>
+      <label class="field">系统用户名<input id="desktop-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128"></label>
+      <label class="field">系统密码（可选）<input id="desktop-password" type="password" autocomplete="off" maxlength="512"></label>
+      <label class="desktop-auto"><input id="desktop-auto" type="checkbox" checked> 短暂断线时自动重连</label>
+      <label class="desktop-auto"><input id="desktop-remember" type="checkbox"> 本页记住这台设备的登录信息</label>
+      <p class="hint">重连会沿用本次填写的信息。勾选记住后，手动断开再连接也会自动填入。刷新、关闭页面或退出工作台后清除。</p>
+      <button class="primary" type="submit">打开远程桌面 ↗</button>
+    </form>
+  </dialog>
   <section id="desktop-view" class="desktop-view" hidden>
     <div class="desktop-toolbar">
       <span class="desktop-title" id="desktop-name">远程桌面</span>

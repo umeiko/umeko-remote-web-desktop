@@ -392,9 +392,13 @@ export async function createRemoteServer(config) {
     const session = getSession(request);
     const deviceId = selectDevice(session, request.body?.deviceId);
     requireOnline(deviceId);
-    const { width, height, quality = 90 } = request.body || {};
-    if (request.body?.password !== undefined) throw fail('工作台不接受系统密码');
-    return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, deviceId,
+    const { username = devices.get(deviceId).desktopUser || webTools.username(deviceId) || '',
+      password = '', width, height, quality = 90 } = request.body || {};
+    if (typeof username !== 'string' || username.length > 128 || username.includes('\0') ||
+        typeof password !== 'string' || password.length > 512 || password.includes('\0') ||
+        (password && !username.trim())) throw fail('请检查目标电脑的系统用户名和密码格式');
+    // RDP credentials belong to this device and one short-lived ticket only.
+    return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, deviceId, username, password,
       width: bounded(width, 640, 3840, 1440), height: bounded(height, 480, 2160, 900),
       quality: bounded(quality, 30, 90, 90) }) };
   });
@@ -521,6 +525,8 @@ export async function createRemoteServer(config) {
       } catch {
         if (socket.readyState === 1) socket.send(instruction('error', '桌面连接失败，请检查本机服务或登录信息', 512));
         socket.close(1011, 'Desktop unavailable'); cleanup();
+      } finally {
+        credentials.password = '';
       }
     });
   });

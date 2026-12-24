@@ -57,7 +57,7 @@ python3 remote/desktop.py ~/.config/umeko-remote/agent.json
 python3 remote/service.py enable --config ~/.config/umeko-remote/agent.json
 ```
 
-首次登录使用用户名 `admin` 和原来的 `admin.umeko-key`。工作台只使用签名验证，浏览器不提交登录私钥或系统密码。已登记的设备和现有 SSH 配置归管理员账号。普通用户在「部署跳板」获取绑定自己账号的部署提示词、Linux AMD64 / ARM64 二进制压缩包及校验文件，在自己的服务器安装后登记公钥。可在网页为已登记设备配置专用 SSH 公钥与主机指纹。
+首次登录使用用户名 `admin` 和原来的 `admin.umeko-key`。工作台只使用密钥签名验证，登录私钥留在浏览器中。连接桌面时可单独填写目标电脑的系统用户名和密码，由网关转交给 RDP 自动登录。已登记的设备和现有 SSH 配置归管理员账号。普通用户在「部署跳板」获取绑定自己账号的部署提示词、Linux AMD64 / ARM64 二进制压缩包及校验文件，在自己的服务器安装后登记公钥。可在网页为已登记设备配置专用 SSH 公钥与主机指纹。
 
 升级时保留 `stateFile` 和它旁边的 `.users`、`.devices`、`.ssh/`。这些文件记录账号授权、撤销状态、设备归属和独立 SSH 凭据，必须限制访问。详见[账号与密钥](docs/guide.md#账号与密钥)。
 
