@@ -42,6 +42,14 @@ export function accountName(value) {
   return value.toLowerCase();
 }
 
+export const validSystemUser = (name) => typeof name === 'string' && /^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(name);
+export function shareName(code) {
+  if (typeof code !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}@[a-f0-9]{32}$/.test(code)) {
+    throw new Error('请复制当前工作台生成的完整用户授权标识');
+  }
+  return code.split('@')[0];
+}
+
 // A public key alone is not proof that its owner intended to enroll it in this account.
 export const enrollmentMessage = (gateway, owner, id) =>
   Buffer.from(['Umeko Remote enrollment v1', gateway, owner, id].join('\n'));

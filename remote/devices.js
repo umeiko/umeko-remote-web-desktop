@@ -2,7 +2,7 @@ import { createPublicKey, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import ssh2 from 'ssh2';
-import { accountName, enrollmentMessage, keyId, verifySignature } from './auth.js';
+import { accountName, digest, enrollmentMessage, keyId, validSystemUser, verifySignature } from './auth.js';
 
 const error = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const admin = 'admin';
@@ -63,7 +63,7 @@ export async function loadDevices(config) {
   for (const record of saved.users) {
     const username = accountName(record.username);
     if (username !== admin && users.has(username)) throw new Error('用户名重复');
-    const user = username === admin ? users.get(admin) : { username, enabled: record.enabled === true, keys: [], createdAt: record.createdAt };
+    const user = username === admin ? users.get(admin) : { username, enabled: record.enabled === true, keys: [], createdAt: record.createdAt, accountId: record.accountId };
     for (const key of record.keys) loadKey(user, { ...key, configured: false });
     users.set(username, user);
   }
@@ -120,6 +120,13 @@ export async function loadDevices(config) {
   const active = (name) => users.get(name)?.enabled === true;
   return {
     entries, canEnroll: !!base, done: () => pending, owned, active, ssh, hasStaticSSH,
+    // Public account reference. Key rotation preserves it, deleting and recreating a name does not.
+    shareCode(name) {
+      const user = users.get(name);
+      if (!user) return null;
+      const ref = digest(JSON.stringify([gateway, name, user.accountId || user.createdAt || 'legacy'])).slice(0, 32);
+      return name + '@' + ref;
+    },
     loginKey(name, id) { return active(name) && users.get(name).keys.find((key) => key.id === id); },
     list() {
       return [...users.values()].map(({ username, enabled, keys, createdAt }) => ({
@@ -135,7 +142,7 @@ export async function loadDevices(config) {
         if (action === 'create' && current) throw error('该用户名已使用', 409);
         if (action !== 'create' && !current) throw error('用户不存在', 404);
         const now = new Date().toISOString();
-        const user = current ? { ...current, keys: [...current.keys] } : { username, enabled: true, createdAt: now, keys: [] };
+        const user = current ? { ...current, keys: [...current.keys] } : { username, enabled: true, createdAt: now, accountId: randomUUID(), keys: [] };
         const next = new Map(users), removed = new Set(revoked);
         next.set(username, user);
         let key;
@@ -202,7 +209,7 @@ export async function loadDevices(config) {
         const device = managedFor(session, id);
         if (hasStaticSSH(id)) throw error('此 SSH 配置由网关管理', 409);
         const { username, hostKeySha256 } = data;
-        if (typeof username !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(username) ||
+        if (!validSystemUser(username) ||
             typeof hostKeySha256 !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(hostKeySha256)) {
           throw error('请填写有效的系统用户名和 Ed25519 主机指纹');
         }

@@ -30,7 +30,8 @@ function signedOut() {
   $('login-form').reset(); $('file-name').textContent = '选择 .umeko-key 密钥文件';
   $('login-button').disabled = true; $('login-button').textContent = '选择密钥后安全登录';
   $('account-name').textContent = ''; $('device-select').replaceChildren();
-  for (const id of ['device-name', 'device-host', 'last-seen', 'uptime', 'desktop-name', 'desktop-target']) $(id).textContent = '';
+  for (const id of ['device-name', 'device-host', 'last-seen', 'uptime', 'desktop-name', 'desktop-target', 'share-note', 'offline-note']) $(id).textContent = '';
+  $('deploy-prompt').value = '';
   $('ssh-command').textContent = ''; $('ssh-connect-command').textContent = '';
   $('mobile-input').value = '';
   ++statusRequest; expires = 0; selected = null; deviceList = [];
@@ -48,7 +49,8 @@ function renderDevices() {
     if (!deviceList.some((device) => device.id === id)) desktopLogins.delete(id);
   }
   const current = [...selector.options].map((option) => [option.value, option.textContent]);
-  const options = deviceList.map(({ id, name, online }) => [id, `${name} · ${online ? '在线' : '离线'}`]);
+  const options = deviceList.map(({ id, name, online, shared, owner }) => [id,
+    `${shared ? '来自 ' + owner + ' · ' : ''}${name} · ${online ? '在线' : '离线'}`]);
   if (JSON.stringify(current) !== JSON.stringify(options)) {
     selector.replaceChildren(...options.map(([id, label]) => new Option(label, id)));
   }
@@ -64,6 +66,11 @@ function renderDevices() {
   show('remove-device', !!selected?.managed);
   show('rename-device', !!selected?.managed);
   show('setup-ssh', !!selected?.canSetSSH);
+  const sharing = selected?.shared
+    ? `${selected.owner} 共享给你 · Linux 账号 ${selected.systemUser} · 独立会话，共用文件`
+    : selected?.sharedWith?.length ? '已共享给 ' + selected.sharedWith.join('、') : '';
+  $('share-note').textContent = sharing;
+  show('share-note', !!sharing);
   $('setup-ssh').textContent = selected?.webTools ? '管理网页 SSH 与文件授权' : '配置网页 SSH 与文件管理';
   $('device-name').textContent = selected?.name || '还没有设备';
   $('device-host').textContent = selected?.online
@@ -80,6 +87,9 @@ function renderDevices() {
   $('offline-note').textContent = local ? '此入口通过家庭局域网直连这台电脑。'
     : !selected ? '每台设备使用独立的公钥登记。'
     : !selected.online ? '离线可能是设备关机、断网或连接器未启动。'
+    : selected.desktopBlocked || selected.sharedDesktopPending ? '访客桌面已暂停。请核对 xrdp 端口、Xorg 和已加载的 Policy=UBI。'
+    : selected.sharingPending ? '有共享授权未生效，请检查账号状态、授权标识和 Linux 登录名。'
+    : selected.shared && !selected.webTools ? '请联系设备所有者配置网页 SSH 和文件管理。'
     : selected.webTools ? '' : '请配置专用 SSH 公钥以启用网页终端和文件管理。';
   show('offline-note', !!$('offline-note').textContent);
   $('connect-desktop').disabled = !selected?.online || !selected.status?.rdp;
@@ -126,7 +136,7 @@ $('device-select').addEventListener('change', (event) => {
   renderDevices();
 });
 $('add-device').addEventListener('click', () => {
-  UmekoAccounts.deployment(account.username);
+  UmekoAccounts.deployment(account.username, account.shareCode);
   $('device-form').reset(); show('device-error', false);
   $('device-dialog').showModal();
 });
@@ -235,9 +245,11 @@ $('copy-command').addEventListener('click', async () => { try { await navigator.
 function showDesktopLogin() {
   const target = desktop?.device || selected;
   if (!target) return;
-  $('desktop-target').textContent = `连接 ${target.name}`;
+  $('desktop-target').textContent = target.shared ? `连接 ${target.owner} 共享的 ${target.name}` : `连接 ${target.name}`;
+  if (target.systemUser && desktopLogins.get(target.id)?.username !== target.systemUser) desktopLogins.delete(target.id);
   const saved = desktopLogins.get(target.id);
-  $('desktop-user').value = desktop?.username || saved?.username || target.desktopUser || '';
+  $('desktop-user').readOnly = !!target.systemUser;
+  $('desktop-user').value = target.systemUser || desktop?.username || saved?.username || target.desktopUser || '';
   $('desktop-password').value = saved?.password || '';
   $('desktop-remember').checked = !!saved;
   $('desktop-login').showModal();

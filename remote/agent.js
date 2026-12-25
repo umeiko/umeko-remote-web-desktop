@@ -6,6 +6,7 @@ import net from 'node:net';
 import { pipeline } from 'node:stream';
 import WebSocket, { createWebSocketStream } from 'ws';
 import { loadIdentity, loginWithKey } from './auth.js';
+import { checkXrdp, readSharing } from './sharing.js';
 
 export function validateBase(value, allowLocal = false) {
   const url = new URL(value);
@@ -22,7 +23,9 @@ const probe = (port) => new Promise((resolve) => {
   socket.once('error', () => finish(false));
 });
 
-export async function startAgent(config, log = (value) => console.log(JSON.stringify(value))) {
+export async function startAgent(config, log = (value) => console.log(JSON.stringify(value)), {
+  readConfig = async () => config, checkDesktop = checkXrdp, refreshMs = 2000,
+} = {}) {
   const base = validateBase(config.url, config.allowLocal === true);
   const identity = await loadIdentity(config.identity);
   const wsBase = base.replace(/^http/, 'ws');
@@ -30,6 +33,37 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
   for (const port of Object.values(ports)) if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('无效的本机端口');
   let stopped = false, control = null, reconnect = null, statusTimer = null, watchdog = null, attempts = 0;
   const active = new Set();
+  let accessTimer, access = readSharing({}), rdpReady = false, lastCheck = 0;
+  async function refreshAccess(socket) {
+    if (socket.refreshing) return;
+    socket.refreshing = true;
+    try {
+      let next;
+      try {
+        const fresh = await readConfig();
+        if (fresh.url !== config.url || fresh.identity !== config.identity) throw new Error();
+        next = readSharing(fresh);
+        if (socket.invalid) report('online', '共享配置已恢复');
+        socket.invalid = false;
+      } catch {
+        next = readSharing({});
+        if (!socket.invalid) report('warning', '无法读取共享配置，已停用访客访问');
+        socket.invalid = true;
+      }
+      const check = next.addresses.size && (!access.addresses.size || Date.now() - lastCheck > 10000);
+      const ready = !!next.addresses.size && (check ? await checkDesktop(ports.rdp) : rdpReady);
+      if (control !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (check) lastCheck = Date.now();
+      for (const channel of active) {
+        if (channel.account && (access.systemUser !== next.systemUser ||
+            next.addresses.get(channel.account) !== channel.address || (channel.isDesktop && !ready))) channel.terminate();
+      }
+      access = next;
+      rdpReady = ready;
+      const update = JSON.stringify({ type: 'access', systemUser: access.systemUser, members: [...access.addresses.keys()], rdpReady });
+      if (update !== socket.lastAccess) { socket.send(update); socket.lastAccess = update; }
+    } finally { socket.refreshing = false; }
+  }
   const report = (state, message) => log({ state, message, time: new Date().toISOString() });
   const sendStatus = async (socket) => {
     const [ssh, rdp] = await Promise.all([probe(ports.ssh), probe(ports.rdp)]);
@@ -38,9 +72,15 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
       uptime: Math.round(os.uptime()), ssh, rdp,
     }));
   };
-  function openChannel(message, parent) {
+  async function openChannel(message, parent) {
+    const account = message.account;
+    const isDesktop = message.service === 'rdp';
+    if (account && isDesktop && (!rdpReady || !await checkDesktop(ports.rdp))) return;
     if (parent !== control || !Object.hasOwn(ports, message.service) || active.size >= 12) return;
+    const address = account ? access.addresses.get(account) : '127.0.0.1';
+    if (!address || (account && isDesktop && !rdpReady)) return;
     const data = new WebSocket(`${wsBase}/ws/channel`, { maxPayload: 1024 * 1024, handshakeTimeout: 12000, perMessageDeflate: false });
+    Object.assign(data, { account, address, isDesktop });
     active.add(data);
     let tcp, stream;
     const timer = setTimeout(() => data.terminate(), 15000);
@@ -52,7 +92,8 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
       try { if (binary || JSON.parse(raw.toString()).type !== 'ready') throw new Error(); }
       catch { return data.terminate(); }
       clearTimeout(timer);
-      tcp = net.connect({ host: '127.0.0.1', port: ports[message.service] });
+      // SSH authorized_keys may restrict the source to exactly 127.0.0.1.
+      tcp = net.connect({ host: '127.0.0.1', port: ports[message.service], localAddress: isDesktop ? address : '127.0.0.1' });
       tcp.setTimeout(15000, () => tcp.destroy());
       tcp.once('connect', () => tcp.setTimeout(0));
       stream = createWebSocketStream(data);
@@ -80,13 +121,16 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
         if (message.type === 'ready') {
           clearTimeout(handshake); attempts = 0;
           report('online', '本机已连接到私人远程工作台');
+          const update = () => refreshAccess(socket).catch(() => socket.terminate());
+          update();
+          accessTimer = setInterval(update, refreshMs);
           sendStatus(socket).catch(() => {});
           statusTimer = setInterval(() => sendStatus(socket).catch(() => {}), 10000);
           watchdog = setInterval(() => { if (Date.now() - lastPing > 45000) socket.terminate(); }, 10000);
-        } else if (message.type === 'open') openChannel(message, socket);
+        } else if (message.type === 'open') openChannel(message, socket).catch(() => socket.terminate());
       });
       socket.once('close', () => {
-        clearTimeout(handshake); clearInterval(statusTimer); clearInterval(watchdog);
+        clearTimeout(handshake); clearInterval(statusTimer); clearInterval(watchdog); clearInterval(accessTimer);
         for (const channel of active) channel.terminate();
         control = null;
         if (!stopped) schedule();
@@ -101,7 +145,7 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
   connect();
   return () => {
     stopped = true;
-    clearTimeout(reconnect); clearInterval(statusTimer); clearInterval(watchdog);
+    clearTimeout(reconnect); clearInterval(statusTimer); clearInterval(watchdog); clearInterval(accessTimer);
     control?.terminate();
     for (const channel of active) channel.terminate();
     report('stopped', '远程连接已关闭');
@@ -110,8 +154,12 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
 
 export async function runAgent(configPath) {
   if (!configPath) throw new Error('用法：node remote/agent.js <连接器配置文件>');
-  const config = JSON.parse(await readFile(configPath, 'utf8'));
-  if (!config.identity.startsWith('/')) config.identity = resolve(dirname(configPath), config.identity);
+  const readConfig = async () => {
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    config.identity = resolve(dirname(configPath), config.identity);
+    return config;
+  };
+  const config = await readConfig();
   const statusFile = process.env.UMEKO_REMOTE_STATUS_FILE;
   let statusWrite = Promise.resolve();
   const report = (value) => {
@@ -122,7 +170,7 @@ export async function runAgent(configPath) {
       await rename(`${statusFile}.tmp`, statusFile);
     }).catch(() => console.error('Cannot update local connector status'));
   };
-  const stop = await startAgent(config, report);
+  const stop = await startAgent(config, report, { readConfig });
   for (const event of ['SIGINT', 'SIGTERM']) process.on(event, () => { stop(); setTimeout(() => process.exit(0), 100).unref(); });
 }
 

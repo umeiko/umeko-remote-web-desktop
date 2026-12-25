@@ -255,3 +255,63 @@ test('a member can provision pinned SSH and use SFTP without static gateway cred
   assert.equal((await post('devices/remove', { deviceId: device.id }, cookie)).status, 200);
   assert.deepEqual(await readdir(join(f.directory, 'state.json.ssh')), []);
 });
+
+test('shared connector keeps separate SSH PTYs and revokes only the removed member including SFTP and outstanding tickets', async (t) => {
+  const f = await fixture(t), owner = await f.login(f.admin), deviceId = f.device.id;
+  const user = await identity(f.directory, 'shared');
+  const headers = (cookie) => ({ cookie, origin: f.origin, 'content-type': 'application/json' });
+  const post = (cookie, path, data = { deviceId }) => fetch(f.base + '/api/' + path, {
+    method: 'POST', body: JSON.stringify(data), headers: headers(cookie),
+  });
+  const get = (cookie, path) => fetch(f.base + '/api/' + path, { headers: headers(cookie) });
+  assert.ok((await post(owner, 'users/create', { username: 'alice', label: 'work', publicKey: user.publicKey })).ok);
+  const { cookie: guest } = await loginWithKey(f.base, { ...user.identity, username: 'alice' });
+  const status = async () => (await get(guest, 'status')).json();
+  const account = (await status()).shareCode;
+  const config = { ...f.agentConfig, sharedUsers: [{ account, slot: 1 }], nextDesktop: 2, systemUser: 'test' };
+  f.stopAgent();
+  const stop = await startAgent(config, () => {}, { refreshMs: 30, checkDesktop: async () => false });
+  t.after(stop);
+  await until(async () => (await status()).device?.webTools);
+  async function terminal(cookie) {
+    const ticket = await (await post(cookie, 'terminal-ticket')).json();
+    const ws = new WebSocket(f.base.replace('http', 'ws') + '/ws/terminal', { headers: headers(cookie) });
+    t.after(() => ws.terminate());
+    ws.output = '';
+    ws.on('message', (data, binary) => {
+      if (binary) ws.output += data.toString();
+      else if (JSON.parse(data).type === 'ready') ws.username = JSON.parse(data).username;
+    });
+    await once(ws, 'open');
+    ws.send(JSON.stringify(ticket));
+    await until(() => ws.output.includes('TEST SHELL'));
+    return ws;
+  }
+  const [first, second] = await Promise.all([terminal(owner), terminal(guest)]);
+  assert.equal(first.username, 'test');
+  assert.equal(second.username, 'test');
+  const input = (ws, data) => ws.send(JSON.stringify({ type: 'input', data }));
+  input(first, 'owner-only');
+  input(second, 'guest-only');
+  await until(() => first.output.includes('owner-only') && second.output.includes('guest-only'));
+  assert.doesNotMatch(first.output, /guest-only/);
+  assert.doesNotMatch(second.output, /owner-only/);
+  assert.equal((await (await get(guest, 'files')).json()).path, f.home);
+  const unused = await (await post(guest, 'ssh-ticket')).json();
+  config.sharedUsers = [];
+  await until(async () => !(await status()).device && second.readyState === 3);
+  assert.equal((await get(guest, 'files?deviceId=' + deviceId)).status, 404);
+  config.sharedUsers = [{ account, slot: 2 }];
+  config.nextDesktop = 3;
+  await until(async () => (await status()).device?.webTools);
+  const tunnel = new WebSocket(f.base.replace('http', 'ws') + '/ws/ssh');
+  t.after(() => tunnel.terminate());
+  await once(tunnel, 'open');
+  tunnel.send(JSON.stringify(unused));
+  assert.equal((await once(tunnel, 'close'))[0], 1008);
+  input(first, 'still-connected');
+  await until(() => first.output.includes('still-connected'));
+  config.systemUser = 'unexpected';
+  await until(async () => !(await status()).device);
+  assert.equal(first.readyState, 1);
+});

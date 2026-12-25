@@ -72,7 +72,7 @@ class ServiceController:
             raise RuntimeError('请安装 Node.js 22 或更新版本')
         runtime = self.install_dir / 'remote'
         runtime.mkdir(parents=True, exist_ok=True)
-        for name in ['agent.js', 'auth.js', 'desktop.py', 'service.py']:
+        for name in ['agent.js', 'auth.js', 'sharing.js', 'connector.js', 'desktop.py', 'service.py']:
             source, destination = ROOT / name, runtime / name
             if source.resolve() != destination.resolve():
                 shutil.copyfile(source, destination)

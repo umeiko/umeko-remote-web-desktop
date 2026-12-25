@@ -133,17 +133,20 @@ window.UmekoAccounts = (() => {
     $('user-search').value = '';
     await load(username);
   }
-  function deployment(username) {
+  function deployment(username, shareCode) {
     const gateway = location.origin + location.pathname.replace(/\/+$/, '');
     text('enroll-owner', username);
     $('deploy-prompt').value = [
-      '请在这台我管理的 Linux 服务器上部署 Umeko Remote 跳板客户端，绑定工作台账号 ' + username + '。网关为 ' + gateway + '。',
-      '1. 用 uname -m 确认架构，x86_64 选 amd64，aarch64 选 arm64。确认系统支持 systemd 和 glibc 2.28+。如果已部署，先核对现有配置和设备归属，不覆盖已有私钥或服务。',
-      '2. 从 ' + gateway + '/downloads/ 下载 umeko-remote-agent-linux-<架构>.tar.gz 和 SHA256SUMS。检查 HTTPS 证书并用 sha256sum 核对对应文件。校验失败就停止。解压后将 umeko-remote-agent 安装到 /usr/local/bin/，权限 0755。',
-      '3. 创建不能登录的系统用户及同名组 umeko-remote-agent，创建其独占的 /etc/umeko-remote-agent 目录，权限 0700。以这个系统用户运行下方命令，设备名可以替换。',
-      'sudo -u umeko-remote-agent /usr/local/bin/umeko-remote-agent init /etc/umeko-remote-agent ' + gateway + ' "我的服务器" ' + username,
-      '4. 把压缩包内的 umeko-remote-agent.service 安装到 /etc/systemd/system/，执行 systemctl daemon-reload 和 systemctl enable --now umeko-remote-agent。只连接本机已有的 SSH 和 xrdp 回环端口，无需开放公网入站，不修改系统认证。',
-      '5. 只把 /etc/umeko-remote-agent/device-public.json 公钥登记文件交给我。我会在工作台登记，请勿读取或传输私钥。登记前客户端会等待并重试。登记后确认服务在线，并提供本机 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 的主机指纹供核对。'
+      '请在我管理的 Linux 服务器上为工作台用户 ' + username + ' 接入 Umeko Remote。网关为 ' + gateway + '。此人将获得同一个 Linux 账号的终端和文件权限，仅限可信成员。',
+      '1. 先检查已有跳板。检查 systemctl 和 systemctl --user 中的 umeko-remote-agent.service、实际 ExecStart、进程及 /etc/umeko-remote-agent/agent.json 和 ~/.config/umeko-remote/agent.json。只核对网关、设备归属和原 Linux 登录名，禁止输出密钥。若有多个实例、网关不匹配或归属不明，先报告，不要另起实例。',
+      '2. 有同网关跳板就复用。保留服务、配置、设备密钥、现有授权和 SSH 设置，禁止重新 init 或登记。若是原所有者无需追加。非本人设备须由设备管理者授权。通过 --help 确认支持 share，旧版按第 4 步校验并原位升级，只重启原服务。若已有桌面或终端在用，先协调重启时间。原服务为 nologin 时沿用已配置的 SSH 和桌面登录名。',
+      '3. 以 agent.json 文件所属用户执行下面命令。先把 AGENT、CONFIG、LOGIN 分别设为已核对的跳板程序路径、agent.json 路径和原 Linux 登录名。授权会自动生效，执行后跳到第 6 步。使用源码版时可换成 node remote/connector.js。',
+      '"$AGENT" share "$CONFIG" ' + shareCode + ' "$LOGIN"',
+      '4. 只有首次安装或升级才下载。用 uname -m 判断架构，x86_64 选 amd64，aarch64 选 arm64，要求 glibc 2.28+。从 ' + gateway + '/downloads/ 下载 umeko-remote-agent-linux-<架构>.tar.gz 和 SHA256SUMS。保留 HTTPS 验证，用 sha256sum 核对对应文件，失败即停。源码版升级需同步 agent.js、auth.js、sharing.js 和 connector.js。',
+      '5. 仅当没有现有跳板时，以当前可登录的 Linux 账号安装，不新建系统用户。把二进制安装至 ~/.local/bin/umeko-remote-agent，权限 0755。执行下方初始化命令。把包内 umeko-remote-agent.user.service 安装为 ~/.config/systemd/user/umeko-remote-agent.service，运行 systemctl --user daemon-reload 和 systemctl --user enable --now umeko-remote-agent，再为当前账号启用 loginctl enable-linger。只交付 device-public.json 供我登记，以及 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 的主机指纹供核对。',
+      '~/.local/bin/umeko-remote-agent init ~/.config/umeko-remote ' + gateway + ' "我的服务器" ' + username,
+      '6. SSH 和桌面使用同一个原有 Linux 登录名。共享桌面须直连本机 xrdp 的 Xorg 虚拟会话，核对 /etc/xrdp/xrdp.ini 的端口和 [Xorg]，检查 /etc/xrdp/sesman.ini 的 [Sessions]，确保 Policy=UBI，MaxSessions 足够，每个 DISPLAY 有独立 dbus-run-session。已有合适配置就不动。有必要时备份后只调整对应项，保存至少 1 秒后在无活动会话时重启 xrdp-sesman 并确认 xrdp 运行。不能安全生效时保留 SSH 并报告原因。不要开放公网端口、修改密码或关闭认证。',
+      '7. 用原程序的 list 命令加上实际配置文件路径，核对成员和分桌状态，检查单实例在线。只报告结果，不传输私钥。撤销本次追加授权可执行 "$AGENT" unshare "$CONFIG" ' + username + '。'
     ].join('\n\n');
     text('copy-deploy', '复制部署提示词');
   }
@@ -204,6 +207,8 @@ window.UmekoAccounts = (() => {
     $('setup-ssh').onclick = () => {
       clearSSH(); sshTarget = ui.selected();
       text('ssh-target', sshTarget.name);
+      $('ssh-username').value = sshTarget.systemUser || sshTarget.desktopUser || '';
+      $('ssh-username').readOnly = !!sshTarget.systemUser;
       $('ssh-dialog').showModal(); editSSH(false);
     };
     $('ssh-dialog').onclose = clearSSH;

@@ -33,6 +33,7 @@ npx --yes postject@1.0.0-alpha.6 "$agent" NODE_SEA_BLOB "$build/connector.blob" 
 UMEKO_AGENT_TEST_BINARY="$agent" node --test --test-name-pattern='connector executable' remote/test/remote.test.js
 
 install -m 644 remote/deploy/umeko-remote-agent.service "$build/package/"
+install -m 644 remote/deploy/umeko-remote-agent.user.service "$build/package/"
 install -m 644 "$(dirname "$node_bin")/../LICENSE" "$build/package/licenses/Node.js.txt"
 install -m 644 node_modules/ws/LICENSE "$build/package/licenses/ws.txt"
 tar -czf "$output/umeko-remote-agent-linux-$asset_arch.tar.gz" -C "$build/package" .

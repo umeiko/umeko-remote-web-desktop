@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import net from 'node:net';
 import { once } from 'node:events';
@@ -12,6 +12,7 @@ import { createRemoteServer } from '../server.js';
 import { loadDevices } from '../devices.js';
 import { keyId, loadIdentity, loginWithKey } from '../auth.js';
 import { startAgent } from '../agent.js';
+import { readSharing, supportsSeparateDesktops, virtualXorg } from '../sharing.js';
 import { openSshTunnel } from '../client.js';
 import { desktopOutput, GuacParser, instruction } from '../guacamole.js';
 
@@ -428,4 +429,122 @@ test('configured admin key can be retired persistently after adding a backup', a
   assert.ok(!restored.loginKey('admin', f.admin.id));
   assert.ok(restored.loginKey('admin', backup.id));
   assert.equal((await f.post('users/revoke', { username: 'admin', keyId: backup.id }, active.cookie)).status, 409);
+});
+
+test('sharing commands preserve enrollment and allocate non-reusable desktop addresses', async (t) => {
+  const directory = await mkdtemp(os.tmpdir() + '/umeko-share-');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = directory + '/agent.json';
+  const run = (...args) => execFileSync(process.execPath, ['remote/connector.js', ...args], { stdio: 'pipe' });
+  const config = async () => JSON.parse(await readFile(path));
+  run('init', directory, 'https://gateway.example/remote', 'demo', 'alice');
+  const initial = await config(), proof = await readFile(directory + '/device-public.json');
+  const bob = 'bob@' + 'b'.repeat(32);
+  run('share', path, bob);
+  run('share', path, bob);
+  assert.deepEqual((await config()).sharedUsers, [{ account: bob, slot: 1 }]);
+  assert.throws(() => run('share', path, 'bob@' + 'c'.repeat(32)));
+  assert.throws(() => run('init', directory, initial.url, 'replacement', 'bob'));
+  assert.deepEqual(await readFile(directory + '/device-public.json'), proof);
+  run('unshare', path, 'bob');
+  run('share', path, 'carol@' + 'a'.repeat(32));
+  const current = await config();
+  assert.deepEqual(current.sharedUsers, [{ account: 'carol@' + 'a'.repeat(32), slot: 2 }]);
+  assert.equal(current.owner, 'alice');
+  assert.equal(current.identity, initial.identity);
+  assert.equal(current.sshPort, initial.sshPort);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.ok(supportsSeparateDesktops('[Sessions]\r\nPolicy = UBI ; required'));
+  const xorg = '[Globals]\nport=tcp://127.0.0.1:3389\n[Xorg]\nport=-1\ncode=20';
+  assert.ok(virtualXorg(xorg, 3389));
+  assert.ok(!virtualXorg(xorg, 3390));
+  assert.ok(!virtualXorg(xorg.replace('-1', '5900'), 3389));
+  for (const ini of ['[Security]\nPolicy=UBI', '[Sessions]\n;Policy=UBI', '[Sessions]\nPolicy=Default',
+    '[Sessions]\nPolicy=UBI\nPolicy=Default']) assert.ok(!supportsSeparateDesktops(ini));
+  assert.throws(() => readSharing({ ...current, sharedUsers: [...current.sharedUsers, { account: bob, slot: 2 }] }));
+});
+
+test('one connector assigns two members distinct and stable RDP sources for a single Linux login', async (t) => {
+  const peers = new Set(), sources = [], names = [];
+  const track = (socket) => { peers.add(socket); socket.on('error', () => {}); socket.on('close', () => peers.delete(socket)); };
+  const rdp = net.createServer((peer) => { track(peer); peer.once('data', () => sources.push(peer.remoteAddress)); });
+  const rdpPort = await listen(rdp);
+  const guacd = net.createServer((socket) => {
+    track(socket);
+    const parser = new GuacParser(([opcode, ...args]) => {
+      if (opcode === 'select') socket.write(instruction('args', 'hostname', 'port', 'username'));
+      if (opcode !== 'connect') return;
+      names.push(args[2]);
+      const target = net.connect({ host: args[0], port: Number(args[1]) });
+      track(target);
+      target.on('connect', () => { target.write('RDP'); socket.write(instruction('ready', 'uuid')); });
+      target.on('close', () => socket.destroy());
+      socket.on('close', () => target.destroy());
+    });
+    socket.on('data', (data) => parser.receive(data.toString()));
+  });
+  const f = await fixture(t, { guacdPort: await listen(guacd) });
+  t.after(() => { for (const socket of peers) socket.destroy(); rdp.close(); guacd.close(); });
+  const admin = (await loginWithKey(f.base, f.admin.identity)).cookie;
+  const status = async (cookie) => (await f.status(cookie)).json();
+  const add = async (name, suffix = '') => {
+    const item = await key(f.directory, name + suffix);
+    assert.ok((await f.post('users/create', userKey(name, item), admin)).ok);
+    return (await userLogin(f, name, item)).cookie;
+  };
+  const alice = await add('alice'), bob = await add('bob'), carol = await add('carol');
+  const deviceId = f.device.id;
+  const sharedUsers = [{ account: (await status(alice)).shareCode, slot: 7 }, { account: (await status(bob)).shareCode, slot: 9 }];
+  const config = { url: f.base, identity: f.device.path, allowLocal: true, rdpPort, sshPort: rdpPort,
+    sharedUsers, nextDesktop: 10, systemUser: 'workstation' };
+  let ready = false;
+  const stop = await startAgent(config, () => {}, { checkDesktop: async () => ready, refreshMs: 25 });
+  t.after(stop);
+  await until(async () => (await status(alice)).device?.desktopBlocked);
+  assert.equal((await f.post('desktop-ticket', { deviceId }, alice)).status, 409);
+  assert.equal((await f.post('ssh-ticket', { deviceId }, alice)).status, 200);
+  assert.equal((await status(carol)).devices.length, 0);
+  assert.equal((await f.post('ssh-ticket', { deviceId }, carol)).status, 404);
+  assert.deepEqual((await status(admin)).device.sharedWith, ['alice', 'bob']);
+  assert.deepEqual((await status(alice)).device.sharedWith, []);
+  assert.equal((await status(alice)).device.managed, false);
+  assert.equal((await fetch(f.base + '/api/devices/ssh?deviceId=' + deviceId, { headers: { cookie: alice } })).status, 403);
+  for (const op of ['rename', 'remove', 'ssh']) {
+    assert.equal((await f.post('devices/' + op, { deviceId, name: 'bad' }, alice)).status, 404);
+  }
+  // Re-read the live ACL and session policy, without restarting the agent.
+  config.sharedUsers = [];
+  await until(async () => !(await status(alice)).device);
+  ready = true;
+  config.sharedUsers = sharedUsers;
+  await until(async () => (await status(alice)).device?.status?.rdp);
+  assert.equal((await f.post('desktop-ticket', { deviceId, username: 'root' }, alice)).status, 409);
+  async function connect(cookie) {
+    const response = await f.post('desktop-ticket', { deviceId, password: 'temporary', account: sharedUsers[1].account }, cookie);
+    assert.equal(response.status, 200);
+    const socket = new WebSocket(f.base.replace('http', 'ws') + '/ws/desktop', { headers: { origin: f.origin, cookie } });
+    t.after(() => socket.terminate());
+    const count = sources.length;
+    await once(socket, 'open');
+    socket.send(JSON.stringify(await response.json()));
+    await until(() => sources.length > count);
+    return socket;
+  }
+  const owner = await connect(admin), first = await connect(alice), other = await connect(bob);
+  first.close();
+  await once(first, 'close');
+  const again = await connect(alice);
+  assert.deepEqual(sources, ['127.0.0.1', '127.64.0.7', '127.64.0.9', '127.64.0.7']);
+  assert.deepEqual(names, Array(4).fill('workstation'));
+  config.sharedUsers = sharedUsers.slice(1);
+  await until(() => again.readyState === 3);
+  assert.equal(other.readyState, 1);
+  assert.equal(owner.readyState, 1);
+  await until(async () => !(await status(alice)).device);
+  assert.equal((await f.post('ssh-ticket', { deviceId }, alice)).status, 404);
+  for (const action of ['enabled', 'delete']) assert.ok((await f.post('users/' + action, { username: 'bob', enabled: false }, admin)).ok);
+  const replacement = await add('bob', '-new');
+  assert.equal((await status(replacement)).devices.length, 0);
+  assert.equal((await f.post('desktop-ticket', { deviceId }, replacement)).status, 404);
+  assert.equal(owner.readyState, 1);
 });

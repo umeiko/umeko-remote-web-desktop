@@ -8,7 +8,7 @@
 2. 电脑需要持续供电、联网，并避免自动休眠。连接器不能从关机状态启动电脑。
 3. 在出差设备打开工作台，输入工作台用户名并选择管理员交付的 `.umeko-key` 文件。
 4. 在「连接目标」选择设备。工作台显示所选设备的在线状态、系统运行时间，以及 SSH、桌面服务状态。
-5. 点击“连接桌面”。工作台会预填该设备已配置的系统用户名，可修改。填写系统密码可自动登录，留空则在目标设备的 xrdp 登录画面中验证。
+5. 点击“连接桌面”。工作台预填该设备的系统用户名。共享跳板固定使用同一个 Linux 登录名。填写系统密码可自动登录，留空则在目标设备的 xrdp 登录画面中验证。
 6. 使用完毕后断开桌面并退出工作台。本机点击“断开”会关闭全部反向连接。开启自启动后，关闭窗口仍保持后台连接；未开启时关闭窗口会断开。
 
 离线表示连接器不可达，可能是关机、断网、休眠或连接器未运行。页面不会把“离线”直接解释成“已关机”。网络恢复后，连接器自动重连。
@@ -23,9 +23,37 @@
 2. 浏览器生成 Ed25519 密钥对，网关只接收登录公钥。下载的 `.umeko-key` 文件包含私钥，请通过安全渠道交付。当前管理弹窗可以再次下载刚签发的那把密钥，切换用户、再次发放或关闭弹窗后无法找回。遗失时请撤销旧密钥并补发。
 3. 在左侧选择存量用户，在右侧查看密钥名称、ID、发放时间或增发密钥。每人最多保留 32 把。按行删除时，该密钥的现有会话及未使用连接票据立即失效，其他密钥不受影响。最后一把管理员密钥无法删除。更换管理员密钥时请先用备用密钥验证登录。
 4. 停用普通账号会断开该用户所有跳板、会话和票据，保留其设备归属。重新启用后，运行中的跳板会自动重连。永久删除用户前，须先由本人解除所有设备授权，再由管理员停用并删除账号。普通用户无法自行注册或增发登录密钥。
-5. 管理员能看到每个账号的设备数量。状态、设备名称、SSH 与文件管理、桌面和隧道的授权范围均限于当前登录账号。每个账号最多登记 64 台设备。
+5. 管理员能看到每个账号的设备数量。成员可以使用本人设备及明确共享给自己的在线设备，只有所有者可以改名、配置 SSH 或移除设备。每个账号最多登记 64 台设备。
 
 工作台只接受密钥签名。目标 Linux 系统的登录验证由其 SSH 或 xrdp 服务负责。工作台账号没有密码登录入口。连接桌面时填写的系统密码仅用于所选设备的 RDP 登录。命令行客户端可用 `--user` 指定账号，新发的密钥也包含账号名。
+
+## 共享现有跳板
+
+从 v1.3.0 起，一台 Linux 服务器只运行一个跳板。每位成员仍然使用自己的工作台登录密钥。当前网关支持每台设备追加 32 个成员，同时最多建立 12 条通道，实际桌面数还受 xrdp 和主机资源限制。
+
+1. 由管理员创建工作台用户。新成员登录后，在「部署跳板」中复制提示词，交给有权管理目标机器的人。提示词内的 `用户名@标识` 绑定网关和用户实例，只用于指定授权对象。更换登录密钥不会丢失授权，删除再新建同名用户需要重新授权。
+2. 检查 `systemctl status umeko-remote-agent` 和 `systemctl --user status umeko-remote-agent`，通过服务的 ExecStart 确认实际配置路径和网关。旧版二进制先核对下载包校验值，再原位替换并重启原服务。源码版同步 `remote/agent.js`、`auth.js`、`sharing.js`、`connector.js` 后重启。不要再次执行 init、创建新服务或重新登记已有设备。
+3. 以配置文件所属用户执行下方操作。将 `ACCOUNT_REF` 替换为新成员提示词中的完整授权标识。旧版系统服务常使用 `/etc/umeko-remote-agent/agent.json`，以原服务账号运行命令，最后一个参数填原有可登录的 Linux 用户名。已有的 nologin 服务账号仍负责运行跳板。
+4. 跳板每两秒检查共享配置并通过已认证的连接同步给网关。设备在线时，成员可在「连接目标」看到来自所有者的共享设备。设备所有者可以看到已生效的成员列表。若原有 SSH 或桌面账号和该 Linux 登录名不一致，共享会暂停。网页终端和文件管理只需所有者配置一次 SSH 授权。
+
+```bash
+AGENT="$HOME/.local/bin/umeko-remote-agent"
+CONFIG="$HOME/.config/umeko-remote/agent.json"
+"$AGENT" share "$CONFIG" "$ACCOUNT_REF" "$(id -un)"
+"$AGENT" list "$CONFIG"
+# 需要撤销时执行下一行
+# "$AGENT" unshare "$CONFIG" bob
+```
+
+使用源码版时以 `node remote/connector.js` 替换上面命令中的 `"$AGENT"`。重复授权同一账号不会重复添加，撤销会关闭该成员在此设备上的连接并取消未使用的票据。不会注销已经断开的 Linux 桌面。请保留 `agent.json` 中的 `nextDesktop` 和 `sharedUsers`，不要把旧编号分给其他人。
+
+### 为同一个 Linux 用户分配独立桌面
+
+使用直连本机的 xrdp 和 Xorg 虚拟会话，确保 `/etc/xrdp/xrdp.ini` 中的监听端口与跳板一致，`[Xorg]` 使用 `port=-1` 和 `code=20`。为每个桌面启动独立 D-Bus 会话，MATE 可参考 [startwm.sh](../remote/deploy/startwm.sh)。备份 `/etc/xrdp/sesman.ini` 后，在原有 `[Sessions]` 中将唯一的 `Policy` 设为 `UBI`，确认 `MaxSessions` 足够。配置写入后至少等一秒，在没有活动会话时重启 `xrdp-sesman` 并确认 `xrdp` 运行。此策略影响整机的 xrdp 会话分配。
+
+[sesman.ini 手册](https://manpages.debian.org/trixie/xrdp/sesman.ini.5.en.html) 说明了用户名、色深和来源 IP 的匹配方式。所有者沿用 127.0.0.1，每个成员分配固定的 127.64.x.y 回环来源地址。断开的桌面仍存活时，重新连接可回到自己的桌面。跳板检查标准 systemd 服务、配置更新时间、端口与策略。无法确认时会停用成员桌面，终端仍可用。只使用 SSH 的机器可以不安装 xrdp。
+
+**仅向可信成员授权。** 工作台、虚拟桌面、SSH 连接和终端输入输出各自独立。所有人仍共用同一 Linux UID、文件、进程权限、命令历史和部分软件配置。单实例应用可能复用其他桌面的进程。用户级服务的配置和设备身份也属于这个 Linux 账号，有终端权限的人可以改动它们。撤销工作台授权不会撤销其他途径取得的系统权限。原生 SSH 隧道仍由目标 SSH 服务验证登录，桌面仍由 xrdp 验证。
 
 ## 新增 Linux 设备
 
@@ -40,21 +68,16 @@ grep '  umeko-remote-agent-linux-arm64.tar.gz$' SHA256SUMS | sha256sum -c -
 mkdir -p umeko-remote-install
 tar -xzf umeko-remote-agent-linux-arm64.tar.gz -C umeko-remote-install
 cd umeko-remote-install
-sudo install -m 0755 umeko-remote-agent /usr/local/bin/umeko-remote-agent
-getent passwd umeko-remote-agent >/dev/null || sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin umeko-remote-agent
-sudo install -d -m 0700 -o umeko-remote-agent -g umeko-remote-agent /etc/umeko-remote-agent
-sudo -u umeko-remote-agent /usr/local/bin/umeko-remote-agent init /etc/umeko-remote-agent https://your-domain.example/remote 'ARM 服务器' alice
-sudo install -m 0644 umeko-remote-agent.service /etc/systemd/system/umeko-remote-agent.service
+install -Dm 0755 umeko-remote-agent "$HOME/.local/bin/umeko-remote-agent"
+"$HOME/.local/bin/umeko-remote-agent" init "$HOME/.config/umeko-remote" https://your-domain.example/remote 'ARM 服务器' alice
+install -Dm 0644 umeko-remote-agent.user.service "$HOME/.config/systemd/user/umeko-remote-agent.service"
+systemctl --user daemon-reload
+systemctl --user enable --now umeko-remote-agent.service
+loginctl enable-linger "$(id -un)"
+systemctl --user status umeko-remote-agent.service --no-pager
 ```
 
-在自己的工作台选择 `/etc/umeko-remote-agent/device-public.json` 或粘贴该文件中的公钥 JSON 进行登记。私钥 `device.umeko-key` 留在本机。登记后启用服务。
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now umeko-remote-agent.service
-sudo systemctl status umeko-remote-agent.service --no-pager
-sudo journalctl -u umeko-remote-agent.service -n 30 --no-pager
-```
+以原来可登录的 Linux 账号执行。在工作台选择 `~/.config/umeko-remote/device-public.json` 或粘贴该文件中的公钥 JSON 进行登记。私钥 `device.umeko-key` 留在本机。登记前连接器会自动重试。旧版系统级服务模板仍保留供已有部署使用。
 
 连接器默认探测本机回环的 SSH 22 和 RDP 3389，可通过 `agent.json` 修改端口。已有 SSH 服务可用于原生 SSH 隧道。网页桌面需要目标设备运行 xrdp，并配置能在无显示器时启动的 Linux 桌面会话。SSH 和 xrdp 沿用现有账户认证，公网只需访问网关的 HTTPS。仅使用 SSH 的服务器可以省略 xrdp。升级已安装的连接器时，替换可执行文件并重启该服务即可。
 

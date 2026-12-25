@@ -132,3 +132,5 @@ body.tools-open{overflow:hidden}.tool-view{position:fixed;inset:0;z-index:2000;b
   .heading-actions { flex:none }
   .device-admin { flex-wrap:wrap }
 }
+
+#share-note { overflow-wrap: anywhere; max-height: 6em; overflow-y: auto; line-height: 1.5; margin: 10px 0 0; }

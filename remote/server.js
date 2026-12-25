@@ -10,7 +10,8 @@ import net from 'node:net';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { pipeline } from 'node:stream';
-import { accountName, digest, randomToken, verifySignature } from './auth.js';
+import { accountName, digest, randomToken, shareName, validSystemUser, verifySignature } from './auth.js';
+import { memberLimit } from './sharing.js';
 import { loadDevices } from './devices.js';
 import { registerRemoteTools } from './tools.js';
 import { desktopOutput, GuacParser, instruction, openDesktop } from './guacamole.js';
@@ -88,14 +89,37 @@ export async function createRemoteServer(config) {
       }
     } catch { /* First start or unavailable status history. */ }
   }
+  // Device identity authenticates the local ACL on this control socket only.
+  // Ownership remains solely in the registry. Old agents never publish an ACL.
+  function permitted(session, device) {
+    if (!device || !session || !registry.active(session.username) || !registry.active(device.owner)) return false;
+    if (device.owner === session.username) return true;
+    const access = connected.get(device.id)?.access;
+    if (!access?.members.has(registry.shareCode(session.username))) return false;
+    return !!sharedLogin(device.id);
+  }
+  const visibleDevices = (session) => [...devices.values()].filter((device) => permitted(session, device))
+    .sort((a, b) => Number(b.owner === session.username) - Number(a.owner === session.username));
   function selectDevice(session, id) {
     if (id === undefined) {
-      const mine = registry.owned(session.username);
+      const mine = visibleDevices(session);
       if (mine.length !== 1) throw fail('请选择要连接的设备', 409);
       return mine[0].id;
     }
-    if (typeof id !== 'string' || devices.get(id)?.owner !== session.username) throw fail('设备不存在或已取消授权', 404);
+    if (typeof id !== 'string' || !permitted(session, devices.get(id))) throw fail('设备不存在或已取消授权', 404);
     return id;
+  }
+  function sharedLogin(id) {
+    const access = connected.get(id)?.access;
+    const sshUser = webTools.username(id), desktopUser = devices.get(id)?.desktopUser;
+    if (!access?.members.size || (sshUser && sshUser !== access.systemUser) ||
+        (desktopUser && desktopUser !== access.systemUser)) return '';
+    return access.systemUser;
+  }
+  function ensureDesktop(session, id) {
+    if (devices.get(id).owner !== session.username && !connected.get(id)?.access?.rdpReady) {
+      throw fail('请核对 xrdp 端口、Xorg 和已加载的 Policy=UBI', 409);
+    }
   }
   function requireOnline(id) {
     if (!lan && connected.get(id)?.socket.readyState !== 1) throw fail('此设备的连接器离线', 409);
@@ -158,7 +182,7 @@ export async function createRemoteServer(config) {
     if (!ticket || ticket.role !== role || ticket.expires <= Date.now()) throw fail('连接凭据已过期', 401);
     if (ticket.sessionId && (!sessions.has(ticket.sessionId) || sessions.get(ticket.sessionId).expires <= Date.now())) throw fail('登录已过期', 401);
     if (ticket.deviceId && (!registry.active(devices.get(ticket.deviceId)?.owner) ||
-        (ticket.sessionId && devices.get(ticket.deviceId)?.owner !== sessions.get(ticket.sessionId)?.username))) {
+        (ticket.sessionId && !permitted(sessions.get(ticket.sessionId), devices.get(ticket.deviceId))))) {
       throw fail('设备授权已失效', 401);
     }
     return ticket;
@@ -185,6 +209,7 @@ export async function createRemoteServer(config) {
   function disconnectDevice(state) {
     if (connected.get(state.id) !== state) return;
     connected.delete(state.id);
+    for (const [key, ticket] of tickets) if (ticket.sessionId && ticket.deviceId === state.id) tickets.delete(key);
     webTools?.disconnect(state.id);
     for (const [id, channel] of channels) {
       if (channel.device !== state) continue;
@@ -208,8 +233,38 @@ export async function createRemoteServer(config) {
     }
     if (!keyId) for (const device of registry.owned(username)) revokeDevice(device.id);
   }
-  async function openChannel(service, deviceId) {
-    if (!devices.has(deviceId)) throw fail('设备不存在', 404);
+  function updateAccess(state, value) {
+    const { members, systemUser, rdpReady } = value;
+    if (!Array.isArray(members) || members.length > memberLimit || (members.length && !validSystemUser(systemUser)) ||
+        (systemUser !== '' && !validSystemUser(systemUser))) throw fail('无效的共享配置');
+    const device = devices.get(state.id);
+    const grants = new Set(members.filter((code) => shareName(code) !== device.owner));
+    const previous = state.access;
+    state.access = { members: grants, systemUser, rdpReady: rdpReady === true };
+    if (!previous?.members.size) return;
+    for (const [sessionId, session] of sessions) {
+      if (device.owner === session.username || !previous.members.has(registry.shareCode(session.username))) continue;
+      const revoked = previous.systemUser !== systemUser || !permitted(session, device);
+      if (!revoked && state.access.rdpReady) continue;
+      if (revoked) webTools.disconnect(state.id, sessionId);
+      for (const [key, ticket] of tickets) {
+        if (ticket.sessionId === sessionId && ticket.deviceId === state.id && (revoked || ticket.role === 'desktop')) tickets.delete(key);
+      }
+      for (const [id, channel] of channels) {
+        if (channel.device !== state || channel.sessionId !== sessionId || (!revoked && channel.service !== 'rdp')) continue;
+        clearTimeout(channel.timeout);
+        channel.reject?.(fail('设备授权已失效', 403));
+        channel.stream?.destroy();
+        channel.socket?.terminate();
+        channels.delete(id);
+      }
+    }
+  }
+  async function openChannel(service, deviceId, sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session || session.expires <= Date.now()) throw fail('登录已过期', 401);
+    selectDevice(session, deviceId);
+    if (service === 'rdp') ensureDesktop(session, deviceId);
     if (lan) return connectLoopback(loopbackPorts[service]);
     requireOnline(deviceId);
     const state = connected.get(deviceId);
@@ -219,8 +274,9 @@ export async function createRemoteServer(config) {
     const id = randomToken(), token = randomToken();
     return new Promise((accept, reject) => {
       const timeout = setTimeout(() => { channels.delete(id); reject(fail('本机连接超时', 504)); }, 12000);
-      channels.set(id, { device: state, tokenHash: digest(token), accept, reject, timeout });
-      state.socket.send(JSON.stringify({ type: 'open', id, token, service }));
+      channels.set(id, { device: state, tokenHash: digest(token), accept, reject, timeout, sessionId, service });
+      const account = devices.get(deviceId).owner === session.username ? undefined : registry.shareCode(session.username);
+      state.socket.send(JSON.stringify({ type: 'open', id, token, service, account }));
     });
   }
   function couple(socket, stream) {
@@ -265,7 +321,7 @@ export async function createRemoteServer(config) {
     const data = await readFile(resolve(root, path));
     app.get(url, async (request, reply) => reply.type(type).send(data));
   }
-  const release = 'https://github.com/umeiko/umeko-remote-web-desktop/releases/download/v1.2.0/';
+  const release = 'https://github.com/umeiko/umeko-remote-web-desktop/releases/download/v1.3.0/';
   for (const asset of ['umeko-remote-agent-linux-amd64.tar.gz', 'umeko-remote-agent-linux-arm64.tar.gz', 'SHA256SUMS']) {
     const file = resolve(root, '../downloads', asset);
     app.get(`${base}/downloads/${asset}`, async (request, reply) => {
@@ -318,15 +374,26 @@ export async function createRemoteServer(config) {
       const [ssh, rdp] = await Promise.all([probe(loopbackPorts.ssh), probe(loopbackPorts.rdp)]);
       localStatus = { ssh, rdp, hostname: os.hostname(), platform: `${os.platform()} ${os.release()}`, uptime: Math.round(os.uptime()) };
     }
-    const list = registry.owned(session.username).map((device) => {
+    const list = visibleDevices(session).map((device) => {
       const state = connected.get(device.id);
+      const shared = device.owner !== session.username;
+      const desktopBlocked = shared && !state?.access?.rdpReady;
+      const systemUser = sharedLogin(device.id);
+      const status = localStatus || state?.status || null;
+      const sharedWith = !shared && state?.access ? [...state.access.members].filter((code) =>
+        permitted({ username: shareName(code) }, device)).map(shareName) : [];
       return { id: device.id, name: device.name, online: !!(lan || state?.socket.readyState === 1),
         lastSeen: lastSeen.get(device.id) || null, connectedAt: state?.connectedAt || null,
-        status: localStatus || state?.status || null, webTools: webTools.enabled(device.id),
-        canSetSSH: !!device.managed && !registry.hasStaticSSH(device.id),
-        desktopUser: device.desktopUser || webTools.username(device.id) || '', managed: device.managed === true };
+        status: status && desktopBlocked ? { ...status, rdp: false } : status, webTools: webTools.enabled(device.id),
+        shared, owner: device.owner, desktopBlocked, sharedWith, systemUser,
+        sharedDesktopPending: !!sharedWith.length && !state?.access?.rdpReady,
+        sharingPending: !shared && (state?.access?.members.size || 0) > sharedWith.length,
+        canSetSSH: !shared && !!device.managed && !registry.hasStaticSSH(device.id),
+        desktopUser: device.desktopUser || webTools.username(device.id) || state?.access?.systemUser || '',
+        managed: !shared && device.managed === true };
     });
     return { authenticated: true, username: session.username, keyId: session.keyId,
+      shareCode: registry.canEnroll ? registry.shareCode(session.username) : undefined,
       initialKey: !!registry.loginKey(session.username, session.keyId)?.configured,
       canManageUsers: registry.canEnroll && session.username === 'admin', expires: session.expires, local: !!lan, canEnroll: registry.canEnroll,
       devices: list, device: list[0] || null, webTools: list[0]?.webTools || false };
@@ -348,13 +415,22 @@ export async function createRemoteServer(config) {
     return registry.rename(selectDevice(session, request.body?.deviceId), request.body?.name, () => getSession(request));
   });
   app.get(`${base}/api/devices/ssh`, async (request) => {
-    const id = selectDevice(getSession(request), request.query?.deviceId);
+    const session = getSession(request);
+    const id = selectDevice(session, request.query?.deviceId);
+    if (devices.get(id).owner !== session.username) throw fail('仅设备所有者可查看 SSH 配置', 403);
     return webTools.describe(id);
   });
   app.post(`${base}/api/devices/ssh`, async (request) => {
     const id = selectDevice(getSession(request), request.body?.deviceId);
     rateLimit(request, 'device-management', 30);
-    await registry.configureSSH(id, request.body, () => getSession(request), (setting) => webTools.configure(id, setting));
+    await registry.configureSSH(id, request.body, () => {
+      const session = getSession(request);
+      const access = connected.get(id)?.access;
+      if (devices.get(id)?.owner === session.username && access?.members.size && request.body.username !== access.systemUser) {
+        throw fail('请使用该跳板的共享 Linux 账号', 409);
+      }
+      return session;
+    }, (setting) => webTools.configure(id, setting));
     return webTools.describe(id);
   });
   app.post(`${base}/api/devices/register`, async (request, reply) => {
@@ -392,8 +468,11 @@ export async function createRemoteServer(config) {
     const session = getSession(request);
     const deviceId = selectDevice(session, request.body?.deviceId);
     requireOnline(deviceId);
-    const { username = devices.get(deviceId).desktopUser || webTools.username(deviceId) || '',
+    ensureDesktop(session, deviceId);
+    const login = sharedLogin(deviceId);
+    const { username = login || devices.get(deviceId).desktopUser || webTools.username(deviceId) || '',
       password = '', width, height, quality = 90 } = request.body || {};
+    if (login && username !== login) throw fail('请使用该跳板的共享 Linux 账号', 409);
     if (typeof username !== 'string' || username.length > 128 || username.includes('\0') ||
         typeof password !== 'string' || password.length > 512 || password.includes('\0') ||
         (password && !username.trim())) throw fail('请检查目标电脑的系统用户名和密码格式');
@@ -417,6 +496,7 @@ export async function createRemoteServer(config) {
         if (connected.get(id) !== state || binary || raw.length > 4096) return socket.close(1008, 'Invalid status');
         try {
           const value = JSON.parse(raw.toString());
+          if (value.type === 'access') return updateAccess(state, value);
           if (value.type !== 'status') return;
           state.status = {
             hostname: String(value.hostname || '').slice(0, 128), platform: String(value.platform || '').slice(0, 64),
@@ -455,7 +535,7 @@ export async function createRemoteServer(config) {
       if (request.cookies[cookieName] && getSession(request).id !== sessionId) throw fail('Invalid session');
       track(socket, sessionId);
       if (socket.readyState !== 1) return;
-      const channel = await openChannel('ssh', deviceId);
+      const channel = await openChannel('ssh', deviceId, sessionId);
       if (socket.readyState !== 1) return channel.destroy();
       socket.send(JSON.stringify({ type: 'ready' }));
       const stream = createWebSocketStream(socket);
@@ -484,7 +564,7 @@ export async function createRemoteServer(config) {
       try {
         let rdpPort = loopbackPorts.rdp;
         if (!lan) {
-          channel = await openChannel('rdp', credentials.deviceId);
+          channel = await openChannel('rdp', credentials.deviceId, credentials.sessionId);
           if (socket.readyState !== 1) return cleanup();
           localServer = net.createServer((peer) => {
             if (localPeer) return peer.destroy();

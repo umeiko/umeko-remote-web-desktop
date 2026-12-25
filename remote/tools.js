@@ -54,8 +54,8 @@ export async function registerRemoteTools(context) {
   function endSession(id) {
     for (const state of connections.values()) if (state.sessionId === id) retire(state, 1008);
   }
-  function disconnect(deviceId) {
-    for (const state of connections.values()) if (state.deviceId === deviceId) retire(state);
+  function disconnect(deviceId, sessionId) {
+    for (const state of connections.values()) if (state.deviceId === deviceId && (!sessionId || state.sessionId === sessionId)) retire(state);
   }
   const usable = (stream) => !stream || (!stream.destroyed && !stream.readableEnded && !stream.writableEnded);
   async function connection(sessionId, deviceId) {
@@ -76,7 +76,7 @@ export async function registerRemoteTools(context) {
     client.once('end', closed); client.once('close', closed);
     state.ready = (async () => {
       try {
-        state.channel = await openChannel('ssh', deviceId);
+        state.channel = await openChannel('ssh', deviceId, sessionId);
         if (state.disposed) { state.channel.destroy(); throw error('登录已结束', 401); }
         state.channel.once('end', closed); state.channel.once('close', closed); state.channel.once('error', closed);
         if (!usable(state.channel)) throw error('本机 SSH 连接已断开', 503);

@@ -1,0 +1,20 @@
+[Unit]
+Description=Umeko headless remote connector
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/umeko-remote-agent run %h/.config/umeko-remote/agent.json
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+UMask=0077
+RuntimeDirectory=umeko-remote-agent
+RuntimeDirectoryMode=0700
+Environment=UMEKO_REMOTE_STATUS_FILE=%t/umeko-remote-agent/status.json
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY SESSION_MANAGER
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
