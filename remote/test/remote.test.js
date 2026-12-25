@@ -548,3 +548,79 @@ test('one connector assigns two members distinct and stable RDP sources for a si
   assert.equal((await f.post('desktop-ticket', { deviceId }, replacement)).status, 404);
   assert.equal(owner.readyState, 1);
 });
+
+test('super admin can list and directly attach to any desktop instance while guests are forbidden', async (t) => {
+  const peers = new Set(), openedDisplays = [];
+  let closedBridges = 0;
+  const track = (socket) => { peers.add(socket); socket.on('error', () => {}); socket.on('close', () => peers.delete(socket)); };
+  const directServer = net.createServer((peer) => { track(peer); peer.once('data', (chunk) => openedDisplays.push(chunk.toString())); });
+  const directPort = await listen(directServer);
+  const guacd = net.createServer((socket) => {
+    track(socket);
+    const parser = new GuacParser(([opcode, ...args]) => {
+      if (opcode === 'select') socket.write(instruction('args', 'hostname', 'port', 'username', 'password'));
+      if (opcode !== 'connect') return;
+      const target = net.connect({ host: args[0], port: Number(args[1]) });
+      track(target);
+      target.on('connect', () => { target.write(`ATTACH:${args[2]}`); socket.write(instruction('ready', 'uuid')); });
+      target.on('close', () => socket.destroy());
+      socket.on('close', () => target.destroy());
+    });
+    socket.on('data', (data) => parser.receive(data.toString()));
+  });
+  const f = await fixture(t, { guacdPort: await listen(guacd) });
+  t.after(() => { for (const socket of peers) socket.destroy(); directServer.close(); guacd.close(); });
+  const admin = (await loginWithKey(f.base, f.admin.identity)).cookie;
+  const aliceKey = await key(f.directory, 'alice-display');
+  assert.ok((await f.post('users/create', userKey('alice', aliceKey), admin)).ok);
+  const alice = (await userLogin(f, 'alice', aliceKey)).cookie;
+  const status = async (cookie) => (await f.status(cookie)).json();
+  const deviceId = f.device.id;
+  const mockDisplays = [
+    { display: 10, managed: false, startedAt: '2026-11-15T12:00:00.000Z', apps: ['Antigravity', 'Chrome'], hasChansrv: true },
+    { display: 11, managed: true, startedAt: '2026-12-25T08:39:00.000Z', apps: [], hasChansrv: true },
+  ];
+  const requestedDisplays = [];
+  const config = {
+    url: f.base, identity: f.device.path, allowLocal: true, rdpPort: directPort, sshPort: directPort,
+    sharedUsers: [{ account: (await status(alice)).shareCode, slot: 1 }], nextDesktop: 2, systemUser: 'workstation',
+  };
+  const stop = await startAgent(config, () => {}, {
+    checkDesktop: async () => true,
+    refreshMs: 25,
+    listDisplays: async () => mockDisplays,
+    openDisplay: async (display) => {
+      requestedDisplays.push(display);
+      const sock = net.connect({ host: '127.0.0.1', port: directPort });
+      track(sock);
+      await once(sock, 'connect');
+      let closed = false;
+      return { socket: sock, close: () => { if (!closed) { closed = true; closedBridges++; sock.destroy(); } } };
+    },
+  });
+  t.after(stop);
+  await until(async () => (await status(admin)).device?.displays?.length === 2);
+  const adminStatus = await status(admin);
+  assert.equal(adminStatus.isAdmin, true);
+  assert.deepEqual(adminStatus.device.displays.map((d) => d.display), [10, 11]);
+
+  await until(async () => (await status(alice)).device?.status?.rdp);
+  const aliceStatus = await status(alice);
+  assert.equal(aliceStatus.isAdmin, false);
+  assert.equal(aliceStatus.device.displays, undefined);
+  assert.equal((await f.post('desktop-ticket', { deviceId, display: 10 }, alice)).status, 403);
+  assert.equal((await f.post('desktop-ticket', { deviceId, display: -1 }, admin)).status, 400);
+  assert.equal((await f.post('desktop-ticket', { deviceId, display: '10' }, admin)).status, 400);
+
+  const ticketRes = await f.post('desktop-ticket', { deviceId, display: 10 }, admin);
+  assert.equal(ticketRes.status, 200);
+  const ws = new WebSocket(f.base.replace('http', 'ws') + '/ws/desktop', { headers: { origin: f.origin, cookie: admin } });
+  t.after(() => ws.terminate());
+  await once(ws, 'open');
+  ws.send(JSON.stringify(await ticketRes.json()));
+  await until(() => openedDisplays.length === 1);
+  assert.deepEqual(requestedDisplays, [10]);
+  assert.equal(openedDisplays[0], 'ATTACH:workstation');
+  ws.close();
+  await until(() => closedBridges === 1);
+});

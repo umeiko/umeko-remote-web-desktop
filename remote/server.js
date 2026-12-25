@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { pipeline } from 'node:stream';
 import { accountName, digest, randomToken, shareName, validSystemUser, verifySignature } from './auth.js';
 import { memberLimit } from './sharing.js';
+import { listDisplays as defaultListDisplays, openDisplayBridge as defaultOpenDisplay, sanitizeDisplays, validDisplayNumber } from './displays.js';
 import { loadDevices } from './devices.js';
 import { registerRemoteTools } from './tools.js';
 import { desktopOutput, GuacParser, instruction, openDesktop } from './guacamole.js';
@@ -41,6 +42,8 @@ export async function createRemoteServer(config) {
   const secure = origin.startsWith('https:');
   if (!secure && !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('远程访问必须使用 HTTPS');
   const lan = config.lan;
+  const getLocalDisplays = config.listDisplays || defaultListDisplays;
+  const attachLocalDisplay = config.openDisplay || defaultOpenDisplay;
   const lanOrigins = new Map();
   let https, subnet;
   const loopbackPorts = { ssh: lan?.sshPort ?? 22, rdp: lan?.rdpPort ?? 3389 };
@@ -121,6 +124,7 @@ export async function createRemoteServer(config) {
       throw fail('请核对 xrdp 端口、Xorg 和已加载的 Policy=UBI', 409);
     }
   }
+  const isSuperAdmin = (session, device) => session?.username === 'admin' && (!device || device.owner === 'admin');
   function requireOnline(id) {
     if (!lan && connected.get(id)?.socket.readyState !== 1) throw fail('此设备的连接器离线', 409);
   }
@@ -260,10 +264,16 @@ export async function createRemoteServer(config) {
       }
     }
   }
-  async function openChannel(service, deviceId, sessionId) {
+  async function openChannel(service, deviceId, sessionId, options = {}) {
     const session = sessions.get(sessionId);
     if (!session || session.expires <= Date.now()) throw fail('登录已过期', 401);
     selectDevice(session, deviceId);
+    const display = options.display;
+    if (display !== undefined) {
+      if (service !== 'rdp' || !isSuperAdmin(session, devices.get(deviceId)) || !validDisplayNumber(display)) {
+        throw fail('仅超级管理员可直接进入指定桌面实例', 403);
+      }
+    }
     if (service === 'rdp') ensureDesktop(session, deviceId);
     if (lan) return connectLoopback(loopbackPorts[service]);
     requireOnline(deviceId);
@@ -276,7 +286,7 @@ export async function createRemoteServer(config) {
       const timeout = setTimeout(() => { channels.delete(id); reject(fail('本机连接超时', 504)); }, 12000);
       channels.set(id, { device: state, tokenHash: digest(token), accept, reject, timeout, sessionId, service });
       const account = devices.get(deviceId).owner === session.username ? undefined : registry.shareCode(session.username);
-      state.socket.send(JSON.stringify({ type: 'open', id, token, service, account }));
+      state.socket.send(JSON.stringify({ type: 'open', id, token, service, account, ...(display !== undefined && { display }) }));
     });
   }
   function couple(socket, stream) {
@@ -368,11 +378,16 @@ export async function createRemoteServer(config) {
   });
   app.get(`${base}/api/status`, async (request) => {
     const session = getSession(request);
-    let localStatus;
+    let localStatus, localDisplays = [];
     if (lan) {
       const probe = (port) => connectLoopback(port).then((socket) => { socket.destroy(); return true; }, () => false);
-      const [ssh, rdp] = await Promise.all([probe(loopbackPorts.ssh), probe(loopbackPorts.rdp)]);
+      const [ssh, rdp, displays] = await Promise.all([
+        probe(loopbackPorts.ssh),
+        probe(loopbackPorts.rdp),
+        isSuperAdmin(session) ? Promise.resolve().then(() => getLocalDisplays()).catch(() => []) : [],
+      ]);
       localStatus = { ssh, rdp, hostname: os.hostname(), platform: `${os.platform()} ${os.release()}`, uptime: Math.round(os.uptime()) };
+      localDisplays = sanitizeDisplays(displays);
     }
     const list = visibleDevices(session).map((device) => {
       const state = connected.get(device.id);
@@ -382,6 +397,7 @@ export async function createRemoteServer(config) {
       const status = localStatus || state?.status || null;
       const sharedWith = !shared && state?.access ? [...state.access.members].filter((code) =>
         permitted({ username: shareName(code) }, device)).map(shareName) : [];
+      const displays = isSuperAdmin(session, device) ? (lan ? localDisplays : (state?.displays || [])) : undefined;
       return { id: device.id, name: device.name, online: !!(lan || state?.socket.readyState === 1),
         lastSeen: lastSeen.get(device.id) || null, connectedAt: state?.connectedAt || null,
         status: status && desktopBlocked ? { ...status, rdp: false } : status, webTools: webTools.enabled(device.id),
@@ -390,9 +406,11 @@ export async function createRemoteServer(config) {
         sharingPending: !shared && (state?.access?.members.size || 0) > sharedWith.length,
         canSetSSH: !shared && !!device.managed && !registry.hasStaticSSH(device.id),
         desktopUser: device.desktopUser || webTools.username(device.id) || state?.access?.systemUser || '',
-        managed: !shared && device.managed === true };
+        managed: !shared && device.managed === true,
+        ...(displays !== undefined && { displays }) };
     });
     return { authenticated: true, username: session.username, keyId: session.keyId,
+      isAdmin: session.username === 'admin',
       shareCode: registry.canEnroll ? registry.shareCode(session.username) : undefined,
       initialKey: !!registry.loginKey(session.username, session.keyId)?.configured,
       canManageUsers: registry.canEnroll && session.username === 'admin', expires: session.expires, local: !!lan, canEnroll: registry.canEnroll,
@@ -471,13 +489,18 @@ export async function createRemoteServer(config) {
     ensureDesktop(session, deviceId);
     const login = sharedLogin(deviceId);
     const { username = login || devices.get(deviceId).desktopUser || webTools.username(deviceId) || '',
-      password = '', width, height, quality = 90 } = request.body || {};
-    if (login && username !== login) throw fail('请使用该跳板的共享 Linux 账号', 409);
+      password = '', width, height, quality = 90, display } = request.body || {};
+    if (display !== undefined) {
+      if (!isSuperAdmin(session, devices.get(deviceId))) throw fail('仅超级管理员可直接进入指定桌面实例', 403);
+      if (!validDisplayNumber(display)) throw fail('无效的桌面实例编号', 400);
+    }
+    if (login && display === undefined && username !== login) throw fail('请使用该跳板的共享 Linux 账号', 409);
     if (typeof username !== 'string' || username.length > 128 || username.includes('\0') ||
         typeof password !== 'string' || password.length > 512 || password.includes('\0') ||
         (password && !username.trim())) throw fail('请检查目标电脑的系统用户名和密码格式');
     // RDP credentials belong to this device and one short-lived ticket only.
     return { ticket: issueTicket({ role: 'desktop', sessionId: session.id, deviceId, username, password,
+      ...(display !== undefined && { display }),
       width: bounded(width, 640, 3840, 1440), height: bounded(height, 480, 2160, 900),
       quality: bounded(quality, 30, 90, 90) }) };
   });
@@ -493,7 +516,7 @@ export async function createRemoteServer(config) {
       connected.set(id, state); markSeen(id); persist();
       socket.on('pong', () => { if (connected.get(id) === state) { state.alive = true; markSeen(id); } });
       socket.on('message', (raw, binary) => {
-        if (connected.get(id) !== state || binary || raw.length > 4096) return socket.close(1008, 'Invalid status');
+        if (connected.get(id) !== state || binary || raw.length > 16384) return socket.close(1008, 'Invalid status');
         try {
           const value = JSON.parse(raw.toString());
           if (value.type === 'access') return updateAccess(state, value);
@@ -503,6 +526,7 @@ export async function createRemoteServer(config) {
             uptime: bounded(value.uptime, 0, 315360000, 0),
             ssh: value.ssh === true, rdp: value.rdp === true,
           };
+          state.displays = sanitizeDisplays(value.displays);
           markSeen(id);
         } catch { socket.close(1008, 'Invalid status'); }
       });
@@ -546,10 +570,10 @@ export async function createRemoteServer(config) {
   });
   app.get(`${base}/ws/desktop`, { websocket: true }, (socket, request) => {
     try { checkOrigin(request); getSession(request); rateLimit(request, 'desktop-ws', 15); } catch { return socket.close(1008); }
-    let desktopSocket, localServer, localPeer, channel, opened = false;
+    let desktopSocket, localServer, localPeer, channel, displayBridge, opened = false;
     const output = desktopOutput(socket);
     const cleanup = () => {
-      output.stop(); desktopSocket?.destroy(); localPeer?.destroy(); channel?.destroy(); localServer?.close();
+      output.stop(); desktopSocket?.destroy(); localPeer?.destroy(); channel?.destroy(); displayBridge?.close?.(); localServer?.close();
     };
     socket.once('close', (code) => {
       cleanup();
@@ -563,21 +587,33 @@ export async function createRemoteServer(config) {
       if (socket.readyState !== 1) return;
       try {
         let rdpPort = loopbackPorts.rdp;
-        if (!lan) {
-          channel = await openChannel('rdp', credentials.deviceId, credentials.sessionId);
+        const directDisplay = credentials.display;
+        if (!lan || directDisplay !== undefined) {
+          let upstream;
+          if (!lan) {
+            channel = await openChannel('rdp', credentials.deviceId, credentials.sessionId,
+              directDisplay !== undefined ? { display: directDisplay } : undefined);
+            upstream = channel;
+          } else {
+            displayBridge = await attachLocalDisplay(directDisplay);
+            upstream = displayBridge.socket;
+          }
           if (socket.readyState !== 1) return cleanup();
           localServer = net.createServer((peer) => {
             if (localPeer) return peer.destroy();
             localPeer = peer;
             localServer.close();
-            couple(peer, channel);
+            couple(peer, upstream);
           });
           localServer.maxConnections = 1;
           await new Promise((resolve, reject) => { localServer.once('error', reject); localServer.listen(0, '127.0.0.1', resolve); });
           rdpPort = localServer.address().port;
         }
         if (socket.readyState !== 1) return cleanup();
-        desktopSocket = await openDesktop({ guacdPort: config.guacdPort || 4822, rdpPort, ...credentials,
+        const rdpCredentials = directDisplay !== undefined
+          ? { ...credentials, username: credentials.username || 'admin', password: 'x' }
+          : credentials;
+        desktopSocket = await openDesktop({ guacdPort: config.guacdPort || 4822, rdpPort, ...rdpCredentials,
           onData: output.send, onSocket: (value) => { desktopSocket = value; output.bind(value); },
           onCapabilities: (capabilities) => {
             if (telemetry === true) output.control({ type: 'desktop', ...capabilities });

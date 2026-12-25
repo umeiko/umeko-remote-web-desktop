@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const base = location.pathname.replace(/\/+$/, '');
 let account = null, identity = null, expires = 0, client = null, keyboard = null, noticeTimer;
-let selected = null, deviceList = [], local = false, statusRequest = 0;
+let selected = null, deviceList = [], local = false, statusRequest = 0, renderedDisplaysKey = '';
 // Opt-in, per-device credentials exist only for this tab and this account.
 const desktopLogins = new Map();
 let publicDevice = null, deviceFileRead = 0;
@@ -33,6 +33,7 @@ function signedOut() {
   for (const id of ['device-name', 'device-host', 'last-seen', 'uptime', 'desktop-name', 'desktop-target', 'share-note', 'offline-note']) $(id).textContent = '';
   $('deploy-prompt').value = '';
   $('ssh-command').textContent = ''; $('ssh-connect-command').textContent = '';
+  $('admin-displays').replaceChildren(); show('admin-displays', false); renderedDisplaysKey = '';
   $('mobile-input').value = '';
   ++statusRequest; expires = 0; selected = null; deviceList = [];
   disconnectDesktop(); UmekoWorkspace.setTarget(null);
@@ -93,6 +94,7 @@ function renderDevices() {
     : selected.webTools ? '' : '请配置专用 SSH 公钥以启用网页终端和文件管理。';
   show('offline-note', !!$('offline-note').textContent);
   $('connect-desktop').disabled = !selected?.online || !selected.status?.rdp;
+  renderAdminDisplays();
   $('show-ssh').disabled = !selected;
   UmekoWorkspace.setTarget(selected);
   UmekoWorkspace.setAvailable(selected?.webTools && selected.online && selected.status?.ssh);
@@ -242,6 +244,65 @@ $('logout').addEventListener('click', async () => { try { await api('logout', {}
 $('show-ssh').addEventListener('click', () => { show('ssh-panel'); $('ssh-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
 $('close-ssh').addEventListener('click', () => show('ssh-panel', false));
 $('copy-command').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('ssh-command').textContent); notice('连接命令已复制'); } catch { notice('请手动选中并复制命令'); } });
+function renderAdminDisplays() {
+  const container = $('admin-displays');
+  const displays = account?.isAdmin && selected?.online && Array.isArray(selected.displays) ? selected.displays : [];
+  const key = selected ? `${selected.id}:${JSON.stringify(displays)}` : '';
+  if (key === renderedDisplaysKey) return;
+  renderedDisplaysKey = key;
+  container.replaceChildren();
+  if (!displays.length) { show('admin-displays', false); return; }
+  const head = document.createElement('div');
+  head.className = 'admin-displays-head';
+  head.textContent = `全部桌面实例（超级管理员 · ${displays.length} 个运行中）`;
+  container.append(head);
+  for (const item of displays) {
+    const row = document.createElement('div');
+    row.className = 'display-row';
+    const meta = document.createElement('div');
+    meta.className = 'display-meta';
+    const top = document.createElement('div');
+    top.className = 'display-top';
+    const label = document.createElement('strong');
+    label.textContent = `:${item.display}`;
+    const tag = document.createElement('span');
+    tag.className = `display-tag${item.managed ? ' managed' : ' orphan'}`;
+    tag.textContent = item.managed ? '默认会话' : '保留中 / 已脱管';
+    top.append(label, tag);
+    if (item.startedAt) {
+      const since = document.createElement('small');
+      since.textContent = `启动于 ${new Date(item.startedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}`;
+      top.append(since);
+    }
+    const apps = document.createElement('div');
+    apps.className = 'display-apps';
+    apps.textContent = item.apps?.length ? item.apps.join(' · ') : '空白桌面';
+    meta.append(top, apps);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary display-enter';
+    button.textContent = `进入 :${item.display} ↗`;
+    button.addEventListener('click', () => enterDesktopDisplay(selected, item.display));
+    row.append(meta, button);
+    container.append(row);
+  }
+  show('admin-displays', true);
+}
+function enterDesktopDisplay(device, display) {
+  if (!device) return;
+  const context = {
+    device, username: device.desktopUser || '', password: '', display,
+    auto: true, mode: $('desktop-quality').value, tier: 0, retries: 0,
+  };
+  $('desktop-login').close();
+  disconnectDesktop(); show('desktop-view');
+  desktop = context;
+  const title = `${device.name} · :${display}`;
+  $('desktop-name').textContent = title; $('desktop-name').title = title;
+  document.body.classList.add('remote-open'); $('workspace').inert = true;
+  context.size = desktopSize();
+  openDesktop(context);
+}
 function showDesktopLogin() {
   const target = desktop?.device || selected;
   if (!target) return;
@@ -396,6 +457,7 @@ async function openDesktop(context) {
     const { ticket } = await api('desktop-ticket', {
       ...current.size, deviceId: context.device.id, quality: current.quality,
       username: context.username, password: current.password,
+      ...(context.display !== undefined && { display: context.display }),
     });
     if (!context.auto) context.password = '';
     if (attempt !== current) return;
@@ -504,7 +566,13 @@ $('desktop-form').addEventListener('submit', (event) => {
   context.size = desktopSize();
   openDesktop(context);
 });
-$('desktop-retry').addEventListener('click', showDesktopLogin);
+$('desktop-retry').addEventListener('click', () => {
+  if (desktop?.display !== undefined) {
+    desktop.retries = 0;
+    show('desktop-retry', false);
+    openDesktop(desktop);
+  } else showDesktopLogin();
+});
 $('desktop-quality').addEventListener('change', () => {
   if (!desktop) return;
   desktop.mode = $('desktop-quality').value;

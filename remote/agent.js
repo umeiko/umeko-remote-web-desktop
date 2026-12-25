@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream';
 import WebSocket, { createWebSocketStream } from 'ws';
 import { loadIdentity, loginWithKey } from './auth.js';
 import { checkXrdp, readSharing } from './sharing.js';
+import { listDisplays as defaultListDisplays, openDisplayBridge as defaultOpenDisplay, validDisplayNumber } from './displays.js';
 
 export function validateBase(value, allowLocal = false) {
   const url = new URL(value);
@@ -25,6 +26,7 @@ const probe = (port) => new Promise((resolve) => {
 
 export async function startAgent(config, log = (value) => console.log(JSON.stringify(value)), {
   readConfig = async () => config, checkDesktop = checkXrdp, refreshMs = 2000,
+  listDisplays = defaultListDisplays, openDisplay = defaultOpenDisplay,
 } = {}) {
   const base = validateBase(config.url, config.allowLocal === true);
   const identity = await loadIdentity(config.identity);
@@ -66,15 +68,21 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
   }
   const report = (state, message) => log({ state, message, time: new Date().toISOString() });
   const sendStatus = async (socket) => {
-    const [ssh, rdp] = await Promise.all([probe(ports.ssh), probe(ports.rdp)]);
+    const [ssh, rdp, displays] = await Promise.all([
+      probe(ports.ssh),
+      probe(ports.rdp),
+      Promise.resolve().then(() => listDisplays()).catch(() => []),
+    ]);
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({
       type: 'status', hostname: os.hostname(), platform: `${os.platform()} ${os.release()}`,
-      uptime: Math.round(os.uptime()), ssh, rdp,
+      uptime: Math.round(os.uptime()), ssh, rdp, displays,
     }));
   };
   async function openChannel(message, parent) {
     const account = message.account;
     const isDesktop = message.service === 'rdp';
+    const hasDisplay = message.display !== undefined;
+    if (hasDisplay && (!isDesktop || account || !validDisplayNumber(message.display))) return;
     if (account && isDesktop && (!rdpReady || !await checkDesktop(ports.rdp))) return;
     if (parent !== control || !Object.hasOwn(ports, message.service) || active.size >= 12) return;
     const address = account ? access.addresses.get(account) : '127.0.0.1';
@@ -82,20 +90,28 @@ export async function startAgent(config, log = (value) => console.log(JSON.strin
     const data = new WebSocket(`${wsBase}/ws/channel`, { maxPayload: 1024 * 1024, handshakeTimeout: 12000, perMessageDeflate: false });
     Object.assign(data, { account, address, isDesktop });
     active.add(data);
-    let tcp, stream;
+    let tcp, stream, bridge;
     const timer = setTimeout(() => data.terminate(), 15000);
-    const cleanup = () => { clearTimeout(timer); tcp?.destroy(); stream?.destroy(); active.delete(data); };
+    const cleanup = () => { clearTimeout(timer); tcp?.destroy(); stream?.destroy(); bridge?.close?.(); active.delete(data); };
     data.on('error', () => {});
     data.once('close', cleanup);
     data.once('open', () => data.send(JSON.stringify({ id: message.id, token: message.token })));
-    data.once('message', (raw, binary) => {
+    data.once('message', async (raw, binary) => {
       try { if (binary || JSON.parse(raw.toString()).type !== 'ready') throw new Error(); }
       catch { return data.terminate(); }
       clearTimeout(timer);
-      // SSH authorized_keys may restrict the source to exactly 127.0.0.1.
-      tcp = net.connect({ host: '127.0.0.1', port: ports[message.service], localAddress: isDesktop ? address : '127.0.0.1' });
-      tcp.setTimeout(15000, () => tcp.destroy());
-      tcp.once('connect', () => tcp.setTimeout(0));
+      if (hasDisplay) {
+        try {
+          bridge = await openDisplay(message.display);
+          if (data.readyState !== WebSocket.OPEN) return cleanup();
+          tcp = bridge.socket;
+        } catch { return data.terminate(); }
+      } else {
+        // SSH authorized_keys may restrict the source to exactly 127.0.0.1.
+        tcp = net.connect({ host: '127.0.0.1', port: ports[message.service], localAddress: isDesktop ? address : '127.0.0.1' });
+        tcp.setTimeout(15000, () => tcp.destroy());
+        tcp.once('connect', () => tcp.setTimeout(0));
+      }
       stream = createWebSocketStream(data);
       stream.on('error', () => {});
       pipeline(tcp, stream, () => data.terminate());
